@@ -2416,6 +2416,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    if (output_draft) {
+        // The reduced head copies rows from output without changing their input basis.
+        const auto it = hdmd.rot.find(output);
+        if (it != hdmd.rot.end()) {
+            hdmd.rot.emplace(output_draft, it->second);
+        }
+    }
 
     return true;
 }
