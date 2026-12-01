@@ -607,8 +607,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
     if constexpr (type_K == GGML_TYPE_Q4_0) {
         flash_attn_tile_load_tile_q4_0<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
-            ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
-             stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
+            (K_h2 + int64_t(k_VKQ_0)*stride_K2, KV_tmp, stride_K2, k_VKQ_sup, k_KQ_0);
     } else {
         constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
@@ -859,8 +858,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         if constexpr (type_V == GGML_TYPE_Q4_0) {
             flash_attn_tile_load_tile_q4_0<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
-                ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
-                 stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
+                (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0, 0);
         } else {
             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
                 (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
@@ -978,8 +976,11 @@ static __global__ void flash_attn_tile(
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
-    using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
-    using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
+    // Direct Q4_0 loading uses byte offsets; unlike half2, a packed block has no scalar stride.
+    using T_K = std::conditional_t<type_K == GGML_TYPE_Q4_0, char, half2>;
+    using T_V = std::conditional_t<type_V == GGML_TYPE_Q4_0, char, half2>;
+    static_assert(type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_F16, "bad tile K type");
+    static_assert(type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_F16, "bad tile V type");
 
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
     const T_K    * GGML_CUDA_RESTRICT K        = (const T_K *) K_ptr;
@@ -1413,7 +1414,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             if (kv_q4_0) {                                                                             \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
                     use_logit_softcap, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;                 \
-                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>                            \
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
             } else {                                                                                   \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
