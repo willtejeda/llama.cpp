@@ -3,8 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-
-from typing import Any, Callable, Iterable, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import numpy as np
 import torch
@@ -13,14 +12,34 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 from .base import LazyTorchTensor, MmprojModel, ModelBase, TextModel, gguf, logger
-
 from .qwen import QwenModel
+
+
+def unlimited_svg_uses_deepseek_v3_pretokenizer(tokenizer: Any) -> bool:
+    """Recognize the published SVG tokenizer's three-stage DeepSeek-V3 split."""
+    try:
+        pre = json.loads(tokenizer.backend_tokenizer.pre_tokenizer.__getstate__())
+        stages = pre["pretokenizers"]
+        return (
+            pre["type"] == "Sequence" and len(stages) == 4
+            and [stage.get("type") for stage in stages] == ["Split", "Split", "Split", "ByteLevel"]
+            and [stage.get("pattern", {}).get("Regex") for stage in stages[:3]] == [
+                r"\p{N}{1,3}",
+                r"[一-龥぀-ゟ゠-ヿ]+",
+                "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+            ]
+            and all(stage.get("behavior") == "Isolated" and not stage.get("invert") for stage in stages[:3])
+            and stages[3].get("use_regex") is False and stages[3].get("add_prefix_space") is False
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 @ModelBase.register("DeepseekOCRForCausalLM")
 @ModelBase.example("deepseek-ai/DeepSeek-OCR")
 class DeepseekOCRVisionModel(MmprojModel):
     # HF dynamic_preprocess() max_num, which differs per model
+    preproc_min_tiles = 2
     preproc_max_tiles = 9
 
     def __init__(self, *args, **kwargs):
@@ -47,7 +66,7 @@ class DeepseekOCRVisionModel(MmprojModel):
         # @bluebread: there's no window_size in config but just add it here anyway
         self.gguf_writer.add_vision_window_size(self.hparams.get("window_size", 14))
 
-        self.gguf_writer.add_vision_preproc_min_tiles(2)
+        self.gguf_writer.add_vision_preproc_min_tiles(self.preproc_min_tiles)
         self.gguf_writer.add_vision_preproc_max_tiles(self.preproc_max_tiles)
 
         # SAM configuration
@@ -104,6 +123,53 @@ class DeepseekOCRVisionModel(MmprojModel):
 @ModelBase.example("baidu/Unlimited-OCR")
 class UnlimitedOCRVisionModel(DeepseekOCRVisionModel):
     preproc_max_tiles = 32
+
+
+def resample_unlimited_svg_position(data: Tensor, name: str) -> Tensor:
+    """Bake the fixed 2048-view positions using the FP16 reference's interpolation."""
+    import torch.nn.functional as F
+
+    data = LazyTorchTensor.to_eager(data).to(torch.float16).to(torch.float32)
+    if name.endswith("sam_model.pos_embed.weight"):
+        data = F.interpolate(data.permute(0, 3, 1, 2), size=(128, 128),
+                             mode="bicubic", antialias=True, align_corners=False)
+        return data.to(torch.float16).to(torch.float32).permute(0, 2, 3, 1)
+    if name.endswith("vision_model.embeddings.position_embedding.weight"):
+        cls, patches = data[:1], data[1:]
+        side = int(patches.shape[0] ** 0.5)
+        if side * side != patches.shape[0]:
+            raise ValueError("CLIP position embedding grid is not square")
+        patches = patches.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0)
+        patches = F.interpolate(patches, size=(32, 32), mode="bicubic", antialias=True, align_corners=False)
+        patches = patches.to(torch.float16).to(torch.float32).squeeze(0).permute(1, 2, 0).reshape(1024, -1)
+        return torch.cat((cls, patches), dim=0)
+    if re.search(r"sam_model\.blocks\.(2|5|8|11)\.attn\.rel_pos_[hw]\.weight$", name):
+        data = F.interpolate(data.T.unsqueeze(0), size=255, mode="linear", align_corners=False)
+        return data.squeeze(0).T.to(torch.float16).to(torch.float32)
+    return data
+
+
+@ModelBase.register("UnlimitedSVGForCausalLM")
+@ModelBase.example("baidu/Unlimited-SVG")
+class UnlimitedSVGVisionModel(DeepseekOCRVisionModel):
+    preproc_min_tiles = 0
+    preproc_max_tiles = 0
+
+    def get_vision_config(self) -> dict[str, Any]:
+        config = super().get_vision_config()
+        config["image_size"] = 2048
+        return config
+
+    def set_gguf_parameters(self):
+        self.preprocessor_config["image_seq_length"] = 1024
+        super().set_gguf_parameters()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if ("sam_model.pos_embed.weight" in name or
+                "sam_model.blocks." in name and ".attn.rel_pos_" in name or
+                name.endswith("vision_model.embeddings.position_embedding.weight")):
+            data_torch = resample_unlimited_svg_position(data_torch, name)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("DeepseekOCR2ForCausalLM")
@@ -227,6 +293,7 @@ class DeepseekModel(TextModel):
     "DeepseekV3ForCausalLM",
     "DeepseekOCRForCausalLM",
     "UnlimitedOCRForCausalLM",
+    "UnlimitedSVGForCausalLM",
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "YoutuForCausalLM",
@@ -253,12 +320,18 @@ class DeepseekV2Model(TextModel):
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
-        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
+        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM", "UnlimitedSVGForCausalLM"):
             self.model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
             self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
             self.gguf_writer.add_architecture()
             # default jinja template
             self.gguf_writer.add_chat_template("{% for m in messages %}{{m['content']}}{% endfor %}")
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if (self.origin_hf_arch == "UnlimitedSVGForCausalLM"
+                and unlimited_svg_uses_deepseek_v3_pretokenizer(tokenizer)):
+            return "deepseek-v3"
+        return super().get_vocab_base_pre(tokenizer)
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:

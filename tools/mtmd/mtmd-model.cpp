@@ -1222,7 +1222,8 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_DEEPSEEKOCR2:
                     {
                         hparams.patch_size = 16;
-                        hparams.image_size = 1024;
+                        const int gguf_image_size = hparams.image_size;
+                        hparams.image_size = 1024; // legacy OCR GGUFs may contain the CLIP training size
                         hparams.warmup_image_size = 1024;
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.image_pad_color = {127, 127, 127};
@@ -1247,6 +1248,10 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
+                        if (hparams.preproc_max_tiles == 0) {
+                            hparams.image_size = gguf_image_size;
+                            hparams.warmup_image_size = gguf_image_size;
+                        }
                         GGML_ASSERT(hparams.preproc_min_tiles >= 0
                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
                                     && hparams.preproc_max_tiles <= 256);

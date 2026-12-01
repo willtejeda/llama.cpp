@@ -1661,16 +1661,36 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseekocr::preprocess(const mtm
 
     // global view: aspect-preserving fit-and-pad to base_size
     mtmd_image_u8 padded;
-    img_tool::resize(img, padded,
-                    { base_size, base_size },
-                    RESIZE_ALGO_BICUBIC,
-                    PAD_NEAREST,
-                    hparams.image_pad_color);
+    if (max_tiles == 0) {
+        // ImageOps.pad: contain with Python's round-to-even, then centered paste
+        // using integer truncation. Keep the existing OCR path unchanged.
+        const double scale = std::min((double) base_size / img_size.width, (double) base_size / img_size.height);
+        const int w = std::max(1, (int) std::nearbyint(img_size.width * scale));
+        const int h = std::max(1, (int) std::nearbyint(img_size.height * scale));
+        mtmd_image_u8 resized;
+        img_tool::resize(img, resized, {w, h}, RESIZE_ALGO_BICUBIC, PAD_NONE);
+        padded.set_size({base_size, base_size}, img.is_placeholder());
+        if (!img.is_placeholder()) {
+            img_tool::fill(padded, hparams.image_pad_color);
+            img_tool::composite(padded, resized, (base_size - w) / 2, (base_size - h) / 2);
+        }
+    } else {
+        img_tool::resize(img, padded, {base_size, base_size}, RESIZE_ALGO_BICUBIC,
+                         PAD_NEAREST, hparams.image_pad_color);
+    }
     output.append_overview(hparams, padded, true);
     output.overview.add_viewsep = true;
+    if (max_tiles == 0) {
+        // The Pascal reference casts normalized image pixels to FP16 before SAM.
+        std::vector<float> values = output.overview.get_ro_buf();
+        for (float & value : values) {
+            value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
+        }
+        output.overview.cpy_buf(values);
+    }
 
     // if this condition doesn't hold, the output is overview only, no tiles
-    if (img_size.width > tile_size || img_size.height > tile_size) {
+    if (max_tiles > 0 && (img_size.width > tile_size || img_size.height > tile_size)) {
         const float           aspect_ratio  = static_cast<float>(img_size.width) / img_size.height;
         const auto            target_ratios = get_target_ratios();
         const mtmd_image_size grid =

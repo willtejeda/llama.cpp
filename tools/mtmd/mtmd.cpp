@@ -1381,7 +1381,9 @@ struct mtmd_context {
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
-                    img_end = "\n"; // prevent empty batch on llama-server
+                    if (models.v->hparams.preproc_max_tiles != 0) {
+                        img_end = "\n"; // prevent empty batch on llama-server for OCR
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
                     ov_img_first = false;
                 } break;
