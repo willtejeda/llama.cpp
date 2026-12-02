@@ -47,7 +47,7 @@ class DeepseekOCRVisionModel(MmprojModel):
         # @bluebread: there's no window_size in config but just add it here anyway
         self.gguf_writer.add_vision_window_size(self.hparams.get("window_size", 14))
 
-        self.gguf_writer.add_vision_preproc_min_tiles(2)
+        self.gguf_writer.add_vision_preproc_min_tiles(min(2, self.preproc_max_tiles))
         self.gguf_writer.add_vision_preproc_max_tiles(self.preproc_max_tiles)
 
         # SAM configuration
@@ -104,6 +104,48 @@ class DeepseekOCRVisionModel(MmprojModel):
 @ModelBase.example("baidu/Unlimited-OCR")
 class UnlimitedOCRVisionModel(DeepseekOCRVisionModel):
     preproc_max_tiles = 32
+
+
+@ModelBase.register("UnlimitedSVGForCausalLM")
+@ModelBase.example("baidu/Unlimited-SVG")
+class UnlimitedSVGVisionModel(DeepseekOCRVisionModel):
+    # one global view of 2048 x 2048 and no tiles (infer(base_size=2048, image_size=2048, crop_mode=False))
+    preproc_max_tiles = 0
+    preproc_image_size = 2048
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # its own name, so a build without the 2048 view refuses the file instead of tiling a 1024 view
+        self.clip_projector_type = gguf.VisionProjectorType.UNLIMITEDSVG
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_vision_preproc_image_size(self.preproc_image_size)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # the position tables are stored already resized for the 2048 view, the way deepencoder.py
+        # resizes them at run time (get_abs_pos_sam, get_rel_pos, get_abs_pos), so nothing is interpolated at load
+        import torch.nn.functional as F
+        grid = self.preproc_image_size // 16
+        dtype = data_torch.dtype
+        if name.endswith(("sam_model.pos_embed", "sam_model.pos_embed.weight")) and data_torch.shape[1] != grid:
+            data_torch = F.interpolate(data_torch.to(torch.float32).permute(0, 3, 1, 2), size=(grid, grid), mode="bicubic",
+                                       antialias=True, align_corners=False).to(dtype).permute(0, 2, 3, 1)
+        elif ".rel_pos_" in name and data_torch.shape[0] == 2 * (1024 // 16) - 1:
+            # global-attention blocks only; the windowed blocks keep their 2 * 14 - 1 rows
+            n = 2 * grid - 1
+            data_torch = F.interpolate(data_torch.to(torch.float32).reshape(1, data_torch.shape[0], -1).permute(0, 2, 1),
+                                       size=n, mode="linear").to(dtype).reshape(-1, n).permute(1, 0)
+        elif name.endswith("vision_model.embeddings.position_embedding.weight"):
+            src = int((data_torch.shape[0] - 1) ** 0.5)
+            tgt = grid // 4
+            if src != tgt:
+                dim = data_torch.shape[-1]
+                grid_embd = data_torch[1:].to(torch.float32).view(1, src, src, dim).permute(0, 3, 1, 2)
+                grid_embd = F.interpolate(grid_embd, size=(tgt, tgt), mode="bicubic", antialias=True,
+                                          align_corners=False).to(dtype).permute(0, 2, 3, 1).reshape(tgt * tgt, dim)
+                data_torch = torch.cat([data_torch[:1], grid_embd], dim=0)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("DeepseekOCR2ForCausalLM")
@@ -227,6 +269,7 @@ class DeepseekModel(TextModel):
     "DeepseekV3ForCausalLM",
     "DeepseekOCRForCausalLM",
     "UnlimitedOCRForCausalLM",
+    "UnlimitedSVGForCausalLM",
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "YoutuForCausalLM",
@@ -253,7 +296,7 @@ class DeepseekV2Model(TextModel):
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
-        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
+        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM", "UnlimitedSVGForCausalLM"):
             self.model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
             self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
             self.gguf_writer.add_architecture()
