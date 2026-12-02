@@ -725,6 +725,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_view = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         const int axis = src_ss[0].axis;
+        const ggml_tensor * src = tensor->src[0];
+        if (src->op == GGML_OP_SSM_SCAN && axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            // Mamba-2 scan packs [y, new states]. Only y exposes heads as a separate dimension.
+            return {tensor->view_offs == 0 ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+        }
         {
             // Keep the split axis when strides match; reshape is ambiguous across singleton dimensions.
             bool all_strides_the_same = true;
@@ -741,16 +746,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return src_ss[0];
             }
         }
-        if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
-            return handle_reshape(src_ss);
-        }
-        if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
+        if (!ggml_is_permuted(tensor) && !ggml_is_permuted(src) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
+            // A view of a fused projection can be contiguous at one token without spanning
+            // the full split axis. Match its outer stride before treating it as a reshape.
             for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
-                if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
+                if (tensor->nb[dim+1] == src->nb[axis+1]) {
                     return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                 }
             }
-            GGML_ABORT("fatal error");
+        }
+        if (ggml_is_contiguous(tensor) && ggml_is_contiguous(src)) {
+            return handle_reshape(src_ss);
         }
         // permuted view: split the view dim that spans the src split axis, other dims must be inside one element of it or outside the span
         if (ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
@@ -1199,7 +1205,22 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_SSM_CONV: {
                 split_state = handle_ssm_conv(src_ss);
             } break;
-            case GGML_OP_SSM_SCAN:
+            case GGML_OP_SSM_SCAN: {
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2) {
+                    GGML_ASSERT(tensor->src[3]->ne[0] == 1); // Mamba-2 scalar decay per head
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_0);
+                    GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1);
+                    GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    // Each shard emits its own y followed by its own updated states. The
+                    // common split propagation below checks matching head/group ratios.
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                } else {
+                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+                }
+            } break;
             case GGML_OP_WIN_PART:
             case GGML_OP_WIN_UNPART:
             case GGML_OP_GET_REL_POS:
