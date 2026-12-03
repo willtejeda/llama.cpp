@@ -5,6 +5,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -645,6 +646,35 @@ static void test_reallocation() {
     }
 }
 
+// Identical shapes don't imply identical lifetimes: an intermediate can become an output.
+static void test_reallocation_output_flag() {
+    dummy_backend backend = dummy_backend_init(64, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    for (bool keep_intermediate : {false, true}) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * a = make_input_with_size(ctx, 16);
+        ggml_tensor * b = make_input_with_size(ctx, 16);
+        ggml_tensor * x = ggml_add(ctx, a, b);
+        ggml_tensor * y = ggml_mul(ctx, x, b);
+        ggml_tensor * z = ggml_add(ctx, a, b);
+        ggml_tensor * w = ggml_add(ctx, y, z);
+        assign_names(ctx);
+        if (keep_intermediate) {
+            ggml_set_output(x);
+        }
+        ggml_set_output(w);
+        ggml_build_forward_expand(graph, w);
+
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        check_no_overlap(graph);
+        if (!keep_intermediate) {
+            GGML_ASSERT(memory_overlap(z, x) || memory_overlap(w, x));
+        }
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1188,6 +1218,9 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    if (const char * track = std::getenv("GGML_SCHED_TRACK_OUTPUT"); track && std::atoi(track) == 1) {
+        run("test_reallocation_output_flag", test_reallocation_output_flag);
+    }
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);

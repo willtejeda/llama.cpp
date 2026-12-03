@@ -475,6 +475,7 @@ struct leaf_alloc {
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    bool output;
 };
 
 struct ggml_gallocr {
@@ -482,6 +483,7 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+    bool track_output;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -525,6 +527,8 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         }
     }
     galloc->n_buffers = n_bufs;
+    const char * track = getenv("GGML_SCHED_TRACK_OUTPUT");
+    galloc->track_output = track && atoi(track) == 1;
 
     return galloc;
 }
@@ -855,6 +859,7 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        node_alloc->output = (node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
         if (node->view_src || node->data) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -1027,6 +1032,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
+            return true;
+        }
+        // A new output must retain its storage past its last graph consumer.
+        if (galloc->track_output && node_alloc->output != ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)) {
             return true;
         }
 
