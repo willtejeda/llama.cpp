@@ -35,10 +35,21 @@ static ggml_tensor * build_attn_inp_kq_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool force_f16 = false) {
+        bool force_f16 = false,
+        bool allow_compact = true) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+    // Indexer masks must remain dense, even when compact causal masks are available.
+    if (allow_compact && !force_f16 && cparams.flash_attn && n_stream == 1 && mctx->kq_mask_compact(ubatch, cparams.causal_attn)) {
+        ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_tokens, 1, 1, 1);
+        ggml_set_input(res);
+        ggml_set_name(res, "attn_inp_kq_mask");
+        // Preserve n_kv for graph reuse, since it is no longer a mask dimension.
+        res->op_params[0] = (int32_t) n_kv;
+        return res;
+    }
 
     // flash attention and the lightning indexer require an f16 mask
     const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -54,10 +65,17 @@ static bool can_reuse_kq_mask(
         ggml_tensor * kq_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool allow_compact = true) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+    const bool compact = allow_compact && cparams.flash_attn && n_stream == 1 && mctx->kq_mask_compact(ubatch, cparams.causal_attn);
+    if (compact || kq_mask->type == GGML_TYPE_I32) {
+        return compact && kq_mask->type == GGML_TYPE_I32 && kq_mask->ne[0] == n_tokens &&
+               kq_mask->op_params[0] == (int32_t) n_kv;
+    }
 
     bool res = true;
 
@@ -73,7 +91,8 @@ static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool allow_compact = true) {
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -87,7 +106,7 @@ static bool can_reuse_attn_mask(
     }
 
     if (!use_rows) {
-        return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
+        return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams, allow_compact);
     }
 
     bool res = true;
@@ -367,6 +386,12 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
+
+    // left unallocated when the graph selects no outputs from it (e.g. the MTP catch-up, which
+    // only stores K/V)
+    if (!out_ids->buffer) {
+        return;
+    }
 
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -853,8 +878,8 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
     res &= self_k_idxs_mla->ne[0] == params.ubatch.n_tokens;
     res &= self_k_idxs_lid->ne[0] == params.ubatch.n_tokens;
 
-    res &= can_reuse_attn_mask(self_attn_mask_mla, mctx->get_mla(), params.ubatch, params.cparams);
-    res &= can_reuse_attn_mask(self_attn_mask_lid, mctx->get_lid(), params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(self_attn_mask_mla, mctx->get_mla(), params.ubatch, params.cparams, false);
+    res &= can_reuse_attn_mask(self_attn_mask_lid, mctx->get_lid(), params.ubatch, params.cparams, false);
 
     return res;
 }
@@ -4036,7 +4061,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
     {
         inp->self_k_idxs_mla = mctx_cur->get_mla()->build_input_k_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_mla.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_mla(), ubatch, cparams);
+        inp->self_attn_mask_mla.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_mla(), ubatch, cparams, false, false);
     }
 
     {

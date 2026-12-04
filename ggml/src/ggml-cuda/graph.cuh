@@ -52,6 +52,11 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    // p100k: generation of ggml_backend_cuda_context::mmvq_q8_1_ptr this graph was captured against. The q8_1
+    // activation cache is a grow-only cudaMalloc whose pointer is baked into captured kernel parameters, and
+    // ggml_cuda_graph_update_required() only compares ggml node properties, so a graph captured before a realloc
+    // would replay against a freed pointer (silent garbage). Checked against mmvq_q8_1_epoch before replay.
+    int mmvq_q8_1_epoch = -1;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {

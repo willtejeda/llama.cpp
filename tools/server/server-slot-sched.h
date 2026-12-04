@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include "server-common.h"
 #include "server-task.h"
 
@@ -56,9 +57,10 @@ struct server_prompt {
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
+    std::vector<uint8_t> spec; // p100k: the draft's carry-over (common_speculative_get_state), e.g. the MTP hidden row
 
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + spec.size();
     }
 };
 
@@ -104,8 +106,10 @@ struct server_prompt_cache {
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // Restore the result of find_better. spec_out is set only when an entry replaces the slot;
+    // an engaged empty vector means that entry has no speculative carry-over.
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+              std::optional<std::vector<uint8_t>> * spec_out = nullptr);
 
     void update();
 };
