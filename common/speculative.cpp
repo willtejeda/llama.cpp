@@ -206,6 +206,10 @@ struct common_speculative_impl {
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
+    // reseed any randomness the draft uses (a sampled draft), so a request's drafts do not depend on
+    // the requests before it
+    virtual void set_seed(uint32_t /*seed*/) {}
+
     virtual bool process(const common_batch & batch) = 0;
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
@@ -1370,6 +1374,75 @@ public:
     }
 };
 
+// LLAMA_SPEC_STOP_ISO=<theta> (default off; start-qwen.sh sets 0.125): the MTP draft stops when the estimated
+// survival of the drafted prefix through this step, prod_{i<d} iso_q(q_i) * iso_p1(p1_d), falls below theta, instead
+// of the p-min test. q_i is the draft's probability of the token it drafted at step i, p1_d the top-1 probability of
+// step d's distribution; the two maps are isotonic fits of the target's p/q acceptance (min(1, p/q)) on traced verify
+// cycles (Qwen3.8-27B UD-Q6_K, sampled drafts at T 1.0; fit and measurements: branch mtp-adaptive-research,
+// p100-docs/mtp-research). The decision for step d uses only step d's distribution and the tokens already drafted,
+// never the token drawn at step d, so the speculative-sampling rule (per-token or block) keeps the output
+// distribution exact. The depth-based p_cum guard still applies.
+static const float spec_stop_iso = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO");
+    return s ? (float) atof(s) : 0.0f;
+}();
+// LLAMA_SPEC_STOP_ISO_TEMP=<lo>,<hi> (default 0.001,1e9: any positive temperature): the target temperatures these
+// tables apply to; the thinking tables below take their own window first, and requests outside both (greedy, T <= 0)
+// keep the p-min test. The tables were fit at the thinking-off sampling (target T 0.7, top-p 0.8, presence 1.5),
+// where the rule measured +4.7% (chat) and +4.8% (long context, 32k-200k). At the thinking sampling (T 1.0, top-p
+// 0.95) they stop too early (measured -0.8% / +1.9%, budget / block verify), hence the thinking tables. Tables
+// recomputed offline for 480 target settings (T 0.3-1.2, top-p, top-k, min-p, presence) came within ~0.1% of these
+// two sets everywhere (/work/bench/mtp3/CF_ANALYSIS.md), so they also serve the temperatures between and beyond.
+static const std::pair<float, float> spec_stop_iso_temp = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_TEMP");
+    float lo = 0.001f, hi = 1e9f;
+    if (s) {
+        sscanf(s, "%f,%f", &lo, &hi);
+    }
+    return std::make_pair(lo, hi);
+}();
+static const float spec_iso_x [24] = { 0.000f, 0.020f, 0.050f, 0.100f, 0.150f, 0.200f, 0.250f, 0.300f, 0.350f, 0.400f, 0.450f, 0.500f,
+                                       0.550f, 0.600f, 0.650f, 0.700f, 0.750f, 0.800f, 0.850f, 0.900f, 0.950f, 0.980f, 0.995f, 1.000f };
+static const float spec_iso_q [24] = { 0.000f, 0.115f, 0.147f, 0.231f, 0.250f, 0.267f, 0.299f, 0.299f, 0.299f, 0.321f, 0.350f, 0.389f,
+                                       0.402f, 0.419f, 0.419f, 0.419f, 0.437f, 0.503f, 0.530f, 0.570f, 0.603f, 0.734f, 0.821f, 0.994f };
+static const float spec_iso_p1[24] = { 0.000f, 0.000f, 0.000f, 0.000f, 0.100f, 0.156f, 0.156f, 0.200f, 0.200f, 0.209f, 0.248f, 0.325f,
+                                       0.328f, 0.369f, 0.369f, 0.369f, 0.399f, 0.431f, 0.502f, 0.522f, 0.573f, 0.708f, 0.812f, 0.994f };
+
+// piecewise-linear between the table's points
+static float spec_iso_lookup(const float * tab, const float x) {
+    if (x <= spec_iso_x[0]) {
+        return tab[0];
+    }
+    for (int j = 1; j < 24; ++j) {
+        if (x <= spec_iso_x[j]) {
+            const float t = (x - spec_iso_x[j - 1]) / (spec_iso_x[j] - spec_iso_x[j - 1]);
+            return tab[j - 1] + t*(tab[j] - tab[j - 1]);
+        }
+    }
+    return tab[23];
+}
+
+// LLAMA_SPEC_STOP_ISO_THINK=<theta> (default off) with LLAMA_SPEC_STOP_ISO_THINK_TEMP=<lo>,<hi> (default 0.95,1.05):
+// the same rule with tables fit on thinking-on cycles (target T 1.0, top-p 0.95, a 2,048-token reasoning budget;
+// the dev split of ~36,000 traced cycles), for requests at those target temperatures. Simulated on held-out
+// prompts: +3.4% at 0.15.
+static const float spec_stop_iso_think = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_THINK");
+    return s ? (float) atof(s) : 0.0f;
+}();
+static const std::pair<float, float> spec_stop_iso_think_temp = [] {
+    const char * s = getenv("LLAMA_SPEC_STOP_ISO_THINK_TEMP");
+    float lo = 0.95f, hi = 1.05f;
+    if (s) {
+        sscanf(s, "%f,%f", &lo, &hi);
+    }
+    return std::make_pair(lo, hi);
+}();
+static const float spec_iso_q_think [24] = { 0.000f, 0.251f, 0.330f, 0.376f, 0.381f, 0.429f, 0.434f, 0.434f, 0.458f, 0.458f, 0.458f, 0.458f,
+                                             0.506f, 0.506f, 0.524f, 0.543f, 0.555f, 0.566f, 0.605f, 0.633f, 0.663f, 0.765f, 0.849f, 0.991f };
+static const float spec_iso_p1_think[24] = { 0.124f, 0.124f, 0.124f, 0.124f, 0.240f, 0.274f, 0.290f, 0.348f, 0.377f, 0.377f, 0.407f, 0.438f,
+                                             0.461f, 0.461f, 0.486f, 0.500f, 0.520f, 0.540f, 0.572f, 0.602f, 0.645f, 0.751f, 0.844f, 0.991f };
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1957,8 +2030,111 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
 
+    // Target positions of the rows above: pending_h holds h at pending_pos (-1: unknown), the row it
+    // replaced is kept as prev_h/prev_pos, and verify row 0 is at verify_pos0. A batch starting at
+    // pos p pairs its first token with h at p-1, looked up here by position: a context-checkpoint
+    // restore, a slot restore or a speculative replay resumes at a position the last process() call
+    // did not end on, and pairing it with whatever row was left over made the draft cache (and so
+    // the greedy output with MTP) depend on earlier requests. An unknown row is zeros.
+    std::vector<llama_pos>          pending_pos;
+    std::vector<llama_pos>          prev_pos;
+    std::vector<std::vector<float>> prev_h;
+    std::vector<llama_pos>          verify_pos0;
+    std::vector<float>              zero_h;
+    int64_t                         n_h_miss = 0;
+
+    const float * h_at(llama_seq_id seq_id, llama_pos pos) {
+        if (pos >= 0) {
+            if (pending_pos[seq_id] == pos) {
+                return pending_h[seq_id].data();
+            }
+            if (prev_pos[seq_id] == pos) {
+                return prev_h[seq_id].data();
+            }
+            const llama_pos i = pos - verify_pos0[seq_id];
+            if (verify_pos0[seq_id] >= 0 && i >= 0 && i < verify_h_rows[seq_id]) {
+                return verify_h[seq_id].data() + (size_t) i * n_embd;
+            }
+            if (++n_h_miss <= 8) {
+                SPC_DBG("MTP: no target h for seq %d pos %d (pending %d, prev %d, verify %d+%d), using zeros\n",
+                        (int) seq_id, (int) pos, (int) pending_pos[seq_id], (int) prev_pos[seq_id],
+                        (int) verify_pos0[seq_id], (int) verify_h_rows[seq_id]);
+            }
+        }
+        return zero_h.data();
+    }
+
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
+
+    // LLAMA_SPEC_PROFILE=1: wall time of each phase, synchronized, printed every 64 draft calls
+    bool    prof = getenv("LLAMA_SPEC_PROFILE") != nullptr;
+
+    // LLAMA_SPEC_SAMPLE_TEMP=T > 0: sample each draft token from the draft's top candidates at
+    // temperature T instead of taking the argmax, and record the distribution in dp.dists so the
+    // target verifies with the speculative-sampling rule. The stop rule is unchanged.
+    float        sample_temp = [] {
+        const char * s = getenv("LLAMA_SPEC_SAMPLE_TEMP");
+        return s ? (float) atof(s) : 0.0f;
+    }();
+    std::mt19937 sample_rng{0x5eed};
+    // LLAMA_SPEC_DRAFT_TOPP=P < 1: also cut the sampled draft distribution to its top-p nucleus, as
+    // the target's sampler does (top-p 0.95 after top-k). Draft mass outside the target's nucleus
+    // can never be accepted. Lossless: dp.dists records the truncated q the token was drawn from.
+    float        sample_top_p = [] {
+        const char * s = getenv("LLAMA_SPEC_DRAFT_TOPP");
+        return s ? (float) atof(s) : 1.0f;
+    }();
+
+    void set_seed(uint32_t seed) override {
+        sample_rng.seed(seed);
+    }
+
+    // Also stop drafting once the product of the drafted tokens' top-1 probabilities would fall
+    // below a threshold. The draft is well calibrated (OPTLOG 192), so this trims the verify to the
+    // tokens likely to be accepted. It pays only deep in the context, where every extra verify token
+    // costs a full pass of attention over the KV cache; at short context a wider verify is nearly
+    // free and a shorter draft only loses tokens (OPTLOG 198). So the threshold follows the depth:
+    // 0 below 16k, rising to 0.22 at 48k and beyond. Without a fixed-width verify every change of
+    // draft length rebuilds the target graph (~26 ms), so the server enables this together with its
+    // padded verify (LLAMA_SPEC_PAD). LLAMA_SPEC_P_CUM=<p> fixes the threshold instead.
+    float p_cum_env = [] {
+        const char * s = getenv("LLAMA_SPEC_P_CUM");
+        return s ? (float) atof(s) : -1.0f;
+    }();
+    std::vector<float> p_cum;
+    std::vector<float> s_iso; // LLAMA_SPEC_STOP_ISO: estimated survival of the drafted prefix
+
+    float p_cum_min(const llama_pos pos) const {
+        if (p_cum_env >= 0.0f) {
+            return p_cum_env;
+        }
+        if (!params.pad_verify) {
+            return 0.0f;
+        }
+        const float t = std::clamp((float) (pos - 16384) / (float) (49152 - 16384), 0.0f, 1.0f);
+        // 0.22 at depth (was 0.3): with the cheaper verify of OPTLOG 204-217, a wider verify pays
+        // (260k, 12 requests each: 0.3 28.36, 0.22 29.22, 0.15 below 0.22)
+        return 0.22f*t;
+    }
+
+
+    int64_t prof_catchup_us = 0, prof_step_us = 0, prof_n_catchup = 0, prof_n_step = 0, prof_n_draft = 0;
+
+    // LLAMA_SPEC_LOG=<path>: one line per cycle and sequence -- position, draft time, time from the
+    // end of drafting to the accept (the verify plus sampling), accepted count, and the top-1
+    // probability of every drafted token, the one that stopped drafting included. For studying
+    // draft-length policies offline.
+    FILE * spec_log = [] {
+        const char * path = getenv("LLAMA_SPEC_LOG");
+        return path ? fopen(path, "a") : nullptr;
+    }();
+    struct spec_log_rec {
+        llama_pos          pos0 = 0;
+        int64_t            t_begin = 0, t_end = 0;
+        std::vector<float> p;
+    };
+    std::vector<spec_log_rec> spec_log_recs;
 
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
@@ -1996,7 +2172,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
-            sparams.top_k    = 10;
+            // LLAMA_SPEC_DRAFT_TOPK: candidates the draft keeps (default 10)
+            sparams.top_k    = getenv("LLAMA_SPEC_DRAFT_TOPK") ? atoi(getenv("LLAMA_SPEC_DRAFT_TOPK")) : 10;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
@@ -2034,6 +2211,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        pending_pos.assign(n_seq, -1);
+        prev_pos.assign(n_seq, -1);
+        prev_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        verify_pos0.assign(n_seq, -1);
+        zero_h.assign(n_embd, 0.0f);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2045,8 +2227,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
+        // shared memory and chained heads keep the host rows. p100k: so does every head for now, because Kmic's
+        // position-aware state (prev_h / prev_pos / verify_pos0, read back by position) needs the verify rows on the
+        // host, and upstream's device-row path skips copying them; revisit when Kmic merges the two
+        constexpr bool dev_rows_with_pos_state = false;
+        if (dev_rows_with_pos_state && !is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2057,6 +2242,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (spec_log) {
+            fclose(spec_log);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2163,7 +2351,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const float * h_row = k == i_batch_beg[seq_id]
-                    ? pending_h[seq_id].data()
+                    ? h_at(seq_id, t.pos[0] - 1)
                     : h_tgt + (size_t) (k - 1) * n_embd;
 
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
@@ -2184,7 +2372,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
+                const int64_t t0 = prof ? ggml_time_us() : 0;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if (prof) {
+                    llama_synchronize(ctx_dft);
+                    prof_catchup_us += ggml_time_us() - t0;
+                    prof_n_catchup++;
+                }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2220,14 +2414,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             verify_h_rows[seq_id] = h_rows;
-
-            if (dev_rows) {
-                // the rows stay on the device until the next target decode, only the pending row comes to the host
-                verify_row0[seq_id] = h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
-                continue;
-            }
-
+            verify_pos0[seq_id]   = batch_in.tokens[h_offset].pos[0];
             verify_h[seq_id].resize((size_t) h_rows * n_embd);
 
             for (int32_t i = 0; i < h_rows; ++i) {
@@ -2235,8 +2422,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
+            std::swap(prev_h[seq_id], pending_h[seq_id]);
+            prev_pos[seq_id] = pending_pos[seq_id];
             std::memcpy(pending_h[seq_id].data(),
                     verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+            pending_pos[seq_id] = batch_in.tokens[i_batch_end[seq_id]].pos[0];
         }
 
         return true;
@@ -2269,6 +2459,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result_q) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
             }
+            dp.dists.clear();
+            p_cum.resize(n_seq);
+            p_cum[seq_id] = 1.0f;
+            s_iso.resize(n_seq);
+            s_iso[seq_id] = 1.0f;
+
+            if (spec_log) {
+                spec_log_recs.resize(n_seq);
+                spec_log_recs[seq_id].pos0    = dp.pos0;
+                spec_log_recs[seq_id].t_begin = ggml_time_us();
+                spec_log_recs[seq_id].p.clear();
+            }
+
+            const float * h_last = h_at(seq_id, dp.pos0 - 1);
 
             // a reset reseeds the chain, which breaks probabilistic drafting
             if (!dp.result_q) {
@@ -2276,12 +2480,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            batch.set_embd_state(idx, { h_last, 1, (size_t) n_embd });
 
             i_last[seq_id] = idx;
 
             if (chain_heads) {
-                chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
+                chain_h[seq_id].assign(h_last, h_last + n_embd);
             }
         }
 
@@ -2304,7 +2508,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            const int64_t t_step = prof ? ggml_time_us() : 0;
+            static const bool tl = getenv("LLAMA_TL") != nullptr;
+            if (tl) { fprintf(stderr, "TL S0 %lld\n", (long long) ggml_time_us()); }
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (tl) { fprintf(stderr, "TL S1 %lld\n", (long long) ggml_time_us()); }
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2322,7 +2530,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
+                if (tl) { llama_synchronize(ctx_dft); fprintf(stderr, "TL S1s %lld\n", (long long) ggml_time_us()); }
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                if (tl) { fprintf(stderr, "TL S2 %lld\n", (long long) ggml_time_us()); }
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -2334,19 +2544,86 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                if (spec_log) {
+                    spec_log_recs[seq_id].p.push_back(cur_p->data[0].p);
+                }
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                const float pc_next = p_cum[seq_id]*cur_p->data[0].p;
+                // the request's target temperature picks the tables: the thinking window first, then the chat tables
+                // (their range, or an unknown temperature), else none (p-min)
+                const float t_tgt     = dparams.at(seq_id).target_temp;
+                const bool  iso_think = spec_stop_iso_think > 0.0f &&
+                                        t_tgt >= spec_stop_iso_think_temp.first && t_tgt <= spec_stop_iso_think_temp.second;
+                const bool  iso_chat  = !iso_think && spec_stop_iso > 0.0f &&
+                                        (t_tgt < 0.0f || (t_tgt >= spec_stop_iso_temp.first && t_tgt <= spec_stop_iso_temp.second));
+                const bool  iso_on    = iso_chat || iso_think;
+                const float iso_theta = iso_chat ? spec_stop_iso : spec_stop_iso_think;
+                const float * iso_tq  = iso_chat ? spec_iso_q  : spec_iso_q_think;
+                const float * iso_tp  = iso_chat ? spec_iso_p1 : spec_iso_p1_think;
+                const bool  stop    = (iso_on ? s_iso[seq_id]*spec_iso_lookup(iso_tp, cur_p->data[0].p) < iso_theta
+                                              : cur_p->data[0].p < params.p_min) ||
+                                      pc_next < p_cum_min(dparams.at(seq_id).pos0);
+                if (stop) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
                     continue;
                 }
-
-                common_sampler_accept(smpl, id, true);
+                p_cum[seq_id] = pc_next;
 
                 auto & dp = dparams.at(seq_id);
+
+                float q_id = cur_p->data[0].p; // the draft's probability of the token it drafts
+                if (sample_temp > 0.0f) {
+                    // cur_p is sorted by p, i.e. by logit
+                    std::vector<llama_token_data> q(cur_p->data, cur_p->data + cur_p->size);
+                    const float l0 = q[0].logit;
+                    double sum = 0.0;
+                    for (auto & c : q) {
+                        c.p = expf((c.logit - l0) / sample_temp);
+                        sum += c.p;
+                    }
+                    for (auto & c : q) {
+                        c.p = (float) (c.p / sum);
+                    }
+                    if (sample_top_p < 1.0f) {
+                        // llama_sampler_top_p's rule: the smallest prefix whose mass reaches top_p
+                        double cum = 0.0;
+                        size_t keep = q.size();
+                        for (size_t j = 0; j < q.size(); ++j) {
+                            cum += q[j].p;
+                            if (cum >= sample_top_p) {
+                                keep = j + 1;
+                                break;
+                            }
+                        }
+                        q.resize(keep);
+                        for (auto & c : q) {
+                            c.p = (float) (c.p / cum);
+                        }
+                    }
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(sample_rng);
+                    double acc = 0.0;
+                    size_t k = 0;
+                    for (; k + 1 < q.size(); ++k) {
+                        acc += q[k].p;
+                        if (u < acc) {
+                            break;
+                        }
+                    }
+                    id = q[k].id;
+                    q_id = q[k].p;
+                    dp.dists.push_back(std::move(q));
+                }
+
+                if (iso_on) {
+                    s_iso[seq_id] *= spec_iso_lookup(iso_tq, q_id);
+                }
+
+                common_sampler_accept(smpl, id, true);
                 auto & result = *dp.result;
 
                 result.push_back(id);
@@ -2385,11 +2662,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            if (prof) {
+                prof_step_us += ggml_time_us() - t_step;
+                prof_n_step++;
+            }
+
             if (batch.size() == 0) {
                 break;
             }
 
             ++i;
+        }
+        if (prof && ++prof_n_draft % 64 == 0) {
+            SPC_INF("profile: catch-up %.2f ms x %.2f/draft, draft step %.2f ms x %.2f/draft\n",
+                    prof_catchup_us/1e3/std::max<int64_t>(1, prof_n_catchup), (double) prof_n_catchup/prof_n_draft,
+                    prof_step_us/1e3/std::max<int64_t>(1, prof_n_step), (double) prof_n_step/prof_n_draft);
         }
 
         if (chain_heads) {
@@ -2405,7 +2692,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            if (spec_log) {
+                spec_log_recs[seq_id].t_end = ggml_time_us();
+            }
         }
+    }
+
+    // the pending row and its position travel with context checkpoints and slot files
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || pending_pos[seq_id] < 0) {
+            return false;
+        }
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(sizeof(llama_pos) + row_bytes);
+        std::memcpy(data.data(), &pending_pos[seq_id], sizeof(llama_pos));
+        std::memcpy(data.data() + sizeof(llama_pos), pending_h[seq_id].data(), row_bytes);
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        // whatever else is stashed belongs to the state being replaced
+        prev_pos[seq_id]      = -1;
+        verify_pos0[seq_id]   = -1;
+        verify_h_rows[seq_id] = 0;
+        pending_pos[seq_id]   = -1;
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (data.size() != sizeof(llama_pos) + row_bytes) {
+            return;
+        }
+        std::memcpy(&pending_pos[seq_id], data.data(), sizeof(llama_pos));
+        std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(llama_pos), row_bytes);
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
@@ -2428,30 +2747,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        pending_pos[seq_id] = verify_pos0[seq_id] + i_h;
+
+        if (spec_log && seq_id < (llama_seq_id) spec_log_recs.size() && spec_log_recs[seq_id].t_end > 0) {
+            const auto & r = spec_log_recs[seq_id];
+            fprintf(spec_log, "%d %lld %lld %d", (int) r.pos0, (long long) (r.t_end - r.t_begin),
+                    (long long) (ggml_time_us() - r.t_end), (int) n_accepted);
+            for (const float pv : r.p) {
+                fprintf(spec_log, " %.4f", pv);
+            }
+            fprintf(spec_log, "\n");
+            fflush(spec_log);
+            spec_log_recs[seq_id].t_end = 0;
+        }
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
-            return false;
-        }
-
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        data.resize(row_bytes);
-        std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
-        return true;
-    }
-
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
-            return;
-        }
-
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        if (data.size() != row_bytes) {
-            return;
-        }
-        std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
-    }
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
@@ -3188,12 +3498,17 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
+
+    // The draft context reserves a compute buffer of its own, and at long context that buffer is
+    // dominated by the KQ mask: n_kv * n_ubatch * sizeof(f16) is 1024 MiB at 262144 x 2048. The
+    // target needs a wide ubatch because that is what buys prefill throughput, but the draft is a
+    // single layer that just loops over more chunks, so it can be capped independently.
+    if (params_spec.n_ubatch > 0) {
+        result.n_ubatch = std::min(result.n_ubatch, params_spec.n_ubatch);
+        result.n_batch  = std::max(result.n_batch,  result.n_ubatch);
+    }
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
-
-    if (params_spec.n_ubatch > 0) {
-        result.n_ubatch = params_spec.n_ubatch;
-    }
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
@@ -3526,6 +3841,15 @@ void common_speculative_free(common_speculative * spec) {
     delete spec;
 }
 
+bool common_speculative_draft_reads_prompt(const common_speculative * spec) {
+    for (const auto & impl : spec->impls) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            return true;
+        }
+    }
+    return false;
+}
+
 common_speculative_draft_params & common_speculative_get_draft_params(
         common_speculative * spec,
         llama_seq_id seq_id) {
@@ -3533,6 +3857,15 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+void common_speculative_set_seed(common_speculative * spec, uint32_t seed) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_seed(seed);
+    }
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
@@ -3689,6 +4022,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
 // TODO: support the case of more than one speculative implementations having a state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+    data.clear();
     if (spec == nullptr) {
         return false;
     }
