@@ -231,8 +231,8 @@ gated_delta_net_cuda(const float * q,
         const float * g_t = g    + sequence * sb3 + h_idx * sb1;
         const float * b_t = beta + sequence * sb3 + h_idx * sb1;
 
-        // replay: one CTA per k head writes k, each column its v (upstream's fused input cpys)
-        const bool st_first = blockIdx.z == 0 && threadIdx.y == 0 && h_idx < neqk1_magic.z;
+        // Pending k has one entry per key head; g and beta have one per value head.
+        const bool st_first = blockIdx.z == 0 && threadIdx.y == 0;
         int t_load = 0;
 
         // load the token the pointers currently address, then step to the next one
@@ -257,7 +257,7 @@ gated_delta_net_cuda(const float * q,
 
             if constexpr (replay) {
                 if (rep.st[0] != nullptr) {
-                    if (st_first) {
+                    if (st_first && h_idx < neqk1_magic.z) {
                         float * dk = rep.st[0] + sequence * rep.st3[0] + t_load * rep.st2[0] + h_idx * S_v + lane;
 #pragma unroll
                         for (int r = 0; r < rows_per_lane; r++) {
