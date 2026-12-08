@@ -2033,7 +2033,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Kmat = (const half *) Kp;
                     ldK  = K->nb[1]/sizeof(half);
                 } else {
-                    fa_gemm_dequant(to_fp16_K, K, Kp, Kf16.ptr, D, nkv_c, stream);
+                    fa_fold::fa_gemm_dequant(to_fp16_K, K, Kp, Kf16.ptr, D, nkv_c, stream);
                     Kmat = Kf16.ptr;
                     ldK  = D;
                 }
@@ -2046,7 +2046,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                         ldV    = V->nb[1]/sizeof(float);
                     } else {
                         // exact for q4_0: d*(q-8) needs 15 significant bits, float has 24
-                        fa_gemm_dequant(to_fp32_V, V, Vp, Vf32.ptr, DV, nkv_c, stream);
+                        fa_fold::fa_gemm_dequant(to_fp32_V, V, Vp, Vf32.ptr, DV, nkv_c, stream);
                         Vmat32 = Vf32.ptr;
                         ldV    = DV;
                     }
@@ -2054,7 +2054,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Vmat = (const half *) Vp;
                     ldV  = V->nb[1]/sizeof(half);
                 } else {
-                    fa_gemm_dequant(to_fp16_V, V, Vp, Vf16.ptr, DV, nkv_c, stream);
+                    fa_fold::fa_gemm_dequant(to_fp16_V, V, Vp, Vf16.ptr, DV, nkv_c, stream);
                     Vmat = Vf16.ptr;
                     ldV  = DV;
                 }
