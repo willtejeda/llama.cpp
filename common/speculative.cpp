@@ -2275,10 +2275,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        // shared memory and chained heads keep the host rows
-        // p100: our position-tracked host rows (pending/prev/verify_pos0) are the default; upstream's
-        // device rows only with LLAMA_MTP_DEV_ROWS=1 (not yet reconciled with the position lookup)
-        if (!is_mem_shared && !chain_heads && getenv("LLAMA_MTP_DEV_ROWS") != nullptr) {
+        // Device rows do not retain the host-side position history used by h_at() and checkpoints.
+        // That path must stay disabled until it tracks and restores the same rows as the host path.
+        constexpr bool dev_rows_with_pos_state = false;
+        if (dev_rows_with_pos_state && !is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);

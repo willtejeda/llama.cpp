@@ -929,6 +929,7 @@ struct llama_model {
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+    std::vector<llama_token> mtp_d2t;   // host map for Qwen4's tensor-split draft logits
 
     // dspark
     struct ggml_tensor * dspark_markov_w1   = nullptr;
@@ -997,6 +998,14 @@ struct llama_model {
     // list of devices used in this model
     std::vector<llama_device> devices;
 
+    // the model files memory mapped in host memory
+    struct mapping {
+        std::string  path;
+        const void * addr;
+        size_t       size;
+    };
+    std::vector<mapping> get_mappings() const;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
@@ -1031,7 +1040,9 @@ struct llama_model {
     llama_split_mode split_mode() const;
     int32_t moe_lru_slots() const;   // p100-series MoE expert cache
     std::unique_ptr<llama_moe_lru> create_moe_lru(const std::vector<ggml_backend_t> & gpu_backends) const;
+    llama_load_mode  load_mode()  const;
     bool no_alloc() const;
+    bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

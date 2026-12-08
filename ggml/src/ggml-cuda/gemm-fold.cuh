@@ -6,7 +6,10 @@
 // Replaces cuBLAS COMPUTE_16F (whole-K fp16 accumulation) for quantized/f16 weights x f32
 // activations. Returns false if it does not handle the shape. See gemm-fold.cu.
 bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                             ggml_tensor * dst);
+                             ggml_tensor * dst, bool f32_out = false);
+
+// Opt-in Pascal fold for FP32-precision matmuls; keep FP32 output, with no FP16 rounding.
+bool ggml_cuda_gemm_fold_f32_on();
 
 // True for a matmul the fold path would take but for its small row count: those run in fp32 cuBLAS
 // instead (exact, and cheap at that size), not in whole-K fp16.

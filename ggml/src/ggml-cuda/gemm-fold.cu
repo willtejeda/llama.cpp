@@ -417,7 +417,7 @@ constexpr int GEMM_FOLD_RASTER = 4;
 // PAIR: two weights sharing X in one launch (gemm_fold_pair). Rows [0, Ms) come from W into Y, rows
 // [Ms, M) from W2 into Y2; Ms is a multiple of BM, so each block sits wholly on one side and every
 // output is computed exactly as in two separate launches.
-template <bool PAIR>
+template <bool PAIR, bool R16 = true>
 __global__ void __launch_bounds__(256, 1) gemm_fold_kernel_u2(
         const half * __restrict__ W, const half * __restrict__ X, const float * __restrict__ cs,
         float * __restrict__ Y, const int M, const int N, const int K, const int64_t sy,
@@ -560,8 +560,10 @@ __global__ void __launch_bounds__(256, 1) gemm_fold_kernel_u2(
                 continue;
             }
             float4 v = make_float4(acc[ih*4 + 0][j]*s, acc[ih*4 + 1][j]*s, acc[ih*4 + 2][j]*s, acc[ih*4 + 3][j]*s);
-            v.x = __half2float(__float2half(v.x)); v.y = __half2float(__float2half(v.y));
-            v.z = __half2float(__float2half(v.z)); v.w = __half2float(__float2half(v.w));
+            if constexpr (R16) {
+                v.x = __half2float(__float2half(v.x)); v.y = __half2float(__float2half(v.y));
+                v.z = __half2float(__float2half(v.z)); v.w = __half2float(__float2half(v.w));
+            }
             *(float4 *) (Yc + n*syc + m) = v;
         }
     }
@@ -849,8 +851,13 @@ bool ggml_cuda_gemm_fold_glu_pending() {
     return gemm_fold_glu != nullptr;
 }
 
+bool ggml_cuda_gemm_fold_f32_on() {
+    static const bool on = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_F32", 0) != 0;
+    return on;
+}
+
 bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                             ggml_tensor * dst) {
+                             ggml_tensor * dst, bool f32_out) {
     const int mode = ggml_cuda_gemm_fold_mode();
     if (!gemm_fold_shape_ok(ctx, src0, src1, dst)) {
         return false;
@@ -862,19 +869,28 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     cudaStream_t stream = ctx.stream();
 
+    // These allocations are not included in the caller's memory plan. Decline before
+    // launching any work so the caller can run the regular matmul on allocation failure.
+    ggml_cuda_pool_alloc<half>  x_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float> s_alloc(ctx.pool());
+    if (!x_alloc.try_alloc(N*K) || !s_alloc.try_alloc(N)) {
+        gemm_fold_partner = nullptr;
+        return false;
+    }
     const half * W16 = (const half *) src0->data;
     ggml_cuda_pool_alloc<half> w_alloc(ctx.pool());
     const half * w_pf = to_fp16 ? gemm_fold_prefetched(ctx, src0) : nullptr;
     if (w_pf != nullptr) {
         W16 = w_pf;
     } else if (to_fp16) {
-        w_alloc.alloc(ggml_nelements(src0));
+        if (!w_alloc.try_alloc(ggml_nelements(src0))) {
+            gemm_fold_partner = nullptr;
+            return false;
+        }
         to_fp16(src0->data, w_alloc.get(), ggml_nelements(src0), stream);
         W16 = w_alloc.get();
     }
 
-    ggml_cuda_pool_alloc<half>  x_alloc(ctx.pool(), N*K);
-    ggml_cuda_pool_alloc<float> s_alloc(ctx.pool(), N);
     {
         // one read of X (same outputs); GGML_CUDA_FOLD_PRESCALE_V=0: the two-pass kernel
         static const bool pv = ggml_cuda_gemm_fold_env("GGML_CUDA_FOLD_PRESCALE_V", 1) != 0;
@@ -918,7 +934,7 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const half  * X16 = x_alloc.get();
     const float * cs  = s_alloc.get();
     float       * Y   = (float *) dst->data;
-    const bool    o16 = mode == 2;
+    const bool    o16 = mode == 2 && !f32_out;
 
     // exchange source: token chunks with an event after each (see xchg in common.cuh)
     static const int xchg_chunks = std::max(1, std::min(8, ggml_cuda_gemm_fold_env("GGML_CUDA_XCHG_CHUNKS", 4)));
@@ -976,21 +992,24 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t M2 = pt->src[0]->ne[1];
         const half * W2 = (const half *) pt->src[0]->data;
         ggml_cuda_pool_alloc<half> w2_alloc(ctx.pool());
-        gemm_fold_learn(ctx, src0, pt->src[0]);
         const half * w2_pf = to_fp16 ? gemm_fold_prefetched(ctx, pt->src[0]) : nullptr;
         if (w2_pf != nullptr) {
             W2 = w2_pf;
         } else if (to_fp16) {
-            w2_alloc.alloc(ggml_nelements(pt->src[0]));
-            to_fp16(pt->src[0]->data, w2_alloc.get(), ggml_nelements(pt->src[0]), stream);
+            if (w2_alloc.try_alloc(ggml_nelements(pt->src[0]))) {
+                to_fp16(pt->src[0]->data, w2_alloc.get(), ggml_nelements(pt->src[0]), stream);
+            }
             W2 = w2_alloc.get();
         }
-        const dim3 gp((M + M2 + BM - 1)/BM, (N + BN - 1)/BN);
-        gemm_fold_launch_u2(true, gp, stream, W16, X16, cs, Y, (int) (M + M2), (int) N, (int) K, sy,
-            W2, (float *) pt->data, (int) M, (int64_t) (pt->nb[1]/sizeof(float)));
-        CUDA_CHECK(cudaGetLastError());
-        gemm_fold_partner_done = true;
-        return true;
+        if (W2 != nullptr) {
+            gemm_fold_learn(ctx, src0, pt->src[0]);
+            const dim3 gp((M + M2 + BM - 1)/BM, (N + BN - 1)/BN);
+            gemm_fold_launch_u2(true, gp, stream, W16, X16, cs, Y, (int) (M + M2), (int) N, (int) K, sy,
+                W2, (float *) pt->data, (int) M, (int64_t) (pt->nb[1]/sizeof(float)));
+            CUDA_CHECK(cudaGetLastError());
+            gemm_fold_partner_done = true;
+            return true;
+        }
     }
     gemm_fold_learn(ctx, src0, nullptr);
     if (ctx.xchg_want && xchg_direct && peer != nullptr && ctx.peer_f16_ok == 1 && N >= 512 && o16 &&
@@ -1060,6 +1079,14 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     if (u2) {
         gemm_fold_launch_u2(false, grid, stream, W16, X16, cs, Y, (int) M, (int) N, (int) K, sy, nullptr, nullptr, 0, 0);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    // The embedded u2 cubins round to FP16; FP32 output uses the non-rounding compiled variant.
+    static const bool u2_f32_env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_U2_F32", 1) != 0;
+    if (f32_out && u2_env && u2_f32_env && K % 64 == 0 && ggml_cuda_gemm_fold_k2() == 128) {
+        gemm_fold_kernel_u2<false, false><<<grid, 256, 0, stream>>>(W16, X16, cs, Y, (int) M, (int) N, (int) K, sy,
+                                                                   nullptr, nullptr, 0, 0);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }

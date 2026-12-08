@@ -416,6 +416,17 @@ static __device__ __forceinline__ int flash_attn_tile_kv_dim_offset(const int k)
     }
 }
 
+// launch_fattn passes F16 strides in half2 units, but direct Q4_0 view strides
+// are bytes: row, head and sequence padding need not be a whole packed block.
+template <typename T_KV>
+static __device__ __forceinline__ const T_KV * flash_attn_tile_kv_stride_offset(const T_KV * ptr, int64_t offset) {
+    if constexpr (std::is_same_v<T_KV, block_q4_0>) {
+        return reinterpret_cast<const T_KV *>(reinterpret_cast<const char *>(ptr) + offset);
+    } else {
+        return ptr + offset;
+    }
+}
+
 // Load a tile of q4_0 K/V straight into shared memory, dequantizing on the way (p100).
 //
 // The tile kernel is otherwise launched with need_f16_K/V, which makes launch_fattn run
@@ -456,7 +467,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
         static_assert(QK4_0 == 32, "bad QK4_0");
         static_assert(J % QK4_0 == 0, "q4_0 tile must start on a block boundary");
 
-        const block_q4_0 * const KV_0 = KV + int64_t(k_VKQ_0)*stride_KV;
+        const block_q4_0 * const KV_0 = flash_attn_tile_kv_stride_offset(KV, int64_t(k_VKQ_0)*stride_KV);
         const int tid = threadIdx.y*warp_size + threadIdx.x;
 
 #pragma unroll
@@ -472,7 +483,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 __align__(16) half2 hi[cpy_ne];
 
                 if (!oob_check || i < i_sup) {
-                    const block_q4_0 * blk = KV_0 + int64_t(i)*stride_KV + s/SPB;
+                    const block_q4_0 * blk = flash_attn_tile_kv_stride_offset(KV_0, int64_t(i)*stride_KV) + s/SPB;
                     const half2 dh = __half2half2(blk->d);
 
                     // qs sits at offset 2 in an 18-byte block, so it is only 2-byte aligned; m is
@@ -530,7 +541,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
         static_assert(QK4_0 == 32, "bad QK4_0");
         static_assert(J % QK4_0 == 0, "q4_0 tile must start on a block boundary");
 
-        const block_q4_0 * const KV_0 = KV + int64_t(k_VKQ_0)*stride_KV;
+        const block_q4_0 * const KV_0 = flash_attn_tile_kv_stride_offset(KV, int64_t(k_VKQ_0)*stride_KV);
 
         auto load = [&] __device__ (const int n) {
             const int stride_j = warp_size >> n;
@@ -563,7 +574,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                             const int base  = iqs < QK4_0/2 ? iqs : iqs - QK4_0/2;
                             const int shift = iqs < QK4_0/2 ? 0 : 4;
 
-                            const block_q4_0 * blk = KV_0 + int64_t(i)*stride_KV + a/QK4_0;
+                            const block_q4_0 * blk = flash_attn_tile_kv_stride_offset(KV_0, int64_t(i)*stride_KV) + a/QK4_0;
                             const float d = __half2float(blk->d);
 #pragma unroll
                             for (int l = 0; l < cpy_ne/2; ++l) {
@@ -1025,8 +1036,8 @@ static __global__ void flash_attn_tile(
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
-    const T_K   * K_h2 = K + s13*sequence + s12*(head0 / gqa_ratio);
-    const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
+    const T_K   * K_h2 = flash_attn_tile_kv_stride_offset(K, s13*sequence + int64_t(s12)*(head0 / gqa_ratio));
+    const T_V   * V_h2 = flash_attn_tile_kv_stride_offset(V, s23*sequence + int64_t(s22)*(head0 / gqa_ratio));
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
@@ -1398,7 +1409,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             if (kv_q4_0) {                                                                             \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
                     use_logit_softcap, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;                  \
-                launch_fattn<DV, cols_per_block/ncols2, ncols2, block_q4_0, block_q4_0>                \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>                            \
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
             } else {                                                                                   \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \

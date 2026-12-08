@@ -1816,6 +1816,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             if constexpr (!swa && !alibi) {
                 static const bool fast = [] { const char * e = getenv("LLAMA_KQ_MASK_FAST"); return !e || atoi(e) != 0; }();
                 if (fast && !prev && args.single_seq && rows == nullptr) {
+                    // Without row indirection, mask columns are cache cells in their original order.
                     const llama_pos * cpos = cells.pos_data();
                     T * row = data + idst;
                     // one pass: the mask row, and a flag per 64 cells for "may hold a cell the other
@@ -1996,6 +1997,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    static const bool tl_mask = getenv("LLAMA_TL_MASK") != nullptr;
+    const int64_t t_start = tl_mask ? ggml_time_us() : 0;
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2040,8 +2044,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
 
-        //const int64_t t_start = ggml_time_us();
-
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
@@ -2062,18 +2064,17 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }
-
-        //const int64_t t_end = ggml_time_us();
-
-        //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
+    }
+    if (tl_mask) {
+        fprintf(stderr, "TL_MASK n_tokens %u : %lld us\n", ubatch->n_tokens, (long long) (ggml_time_us() - t_start));
     }
 }
 
 bool llama_kv_cache::kq_mask_compact_static() const {
     static const bool on = [] { const char * e = getenv("LLAMA_KQ_MASK_COMPACT"); return !e || atoi(e) != 0; }();
-    // models with a sparse-attention indexer (QSA / DSA) build their selection masks from the full kq_mask layout
+    // Sparse-attention indexers consume the full mask layout, not prefix lengths.
     return on && n_seq_max == 1 && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && v_cells.size() == 1 &&
-           hparams.indexer_top_k == 0;
+        hparams.indexer_n_head == 0 && hparams.indexer_top_k == 0;
 }
 
 bool llama_kv_cache::kq_mask_prefix(const llama_ubatch * ubatch, uint32_t n_kv, bool causal_attn, int32_t * L) const {
@@ -3406,6 +3407,7 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     ggml_tensor * dst = attn_mask.raw;
     if (dst != nullptr && dst->buffer != nullptr && dst->type == GGML_TYPE_I32) {
+        GGML_ASSERT(attn_mask.rows == nullptr);
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
         GGML_ASSERT(dst->ne[0] == (int64_t) ubatch->n_tokens);
         if (!kv->kq_mask_prefix(ubatch, n_kv, causal_attn, (int32_t *) dst->data)) {

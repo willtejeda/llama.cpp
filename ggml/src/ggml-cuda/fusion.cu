@@ -1334,6 +1334,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // scale_out*sigmoid(post) as the hc_post weights (qwen4exp hc_combine when inject was already scaled in hc_mix)
+    std::initializer_list<enum ggml_op> hc_post_gate_ops_3 = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+    if (is_equal(hc_post_gate_ops_3, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1720,7 +1738,8 @@ bool ggml_cuda_ab_alt() {
 // Nodes between the two (the up weights' LRU assembly) that do not read the gate's output run first. GGML_CUDA_TMM_GU (knob) = 0: off
 static int ggml_cuda_try_fuse_gate_up(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * g = cgraph->nodes[i];
-    if (g->op != GGML_OP_MUL_MAT_ID || g->src[1]->ne[2] <= 32 || ggml_knob_i32("GGML_CUDA_TMM_GU", 1) == 0) {
+    if (g->op != GGML_OP_MUL_MAT_ID || ggml_get_src_scale(g, 0) || g->src[1]->ne[2] <= 32 ||
+            ggml_knob_i32("GGML_CUDA_TMM_GU", 1) == 0) {
         return 0;
     }
     static const bool lru_host = [] { const char * e = getenv("LLAMA_MOE_LRU_HOST"); return e && atoi(e) >= 0; }();
@@ -1729,7 +1748,8 @@ static int ggml_cuda_try_fuse_gate_up(ggml_backend_cuda_context * ctx, ggml_cgra
     }
     for (int j = i + 1; j < cgraph->n_nodes && j <= i + 3; ++j) {
         ggml_tensor * u = cgraph->nodes[j];
-        if (u->op == GGML_OP_MUL_MAT_ID && u->src[1] == g->src[1] && u->src[2] == g->src[2] && (u->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        if (u->op == GGML_OP_MUL_MAT_ID && !ggml_get_src_scale(u, 0) && u->src[1] == g->src[1] &&
+                u->src[2] == g->src[2] && (u->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             bool u_tmp = false;
             for (int k = i + 1; k < j; ++k) {
                 const ggml_tensor * n = cgraph->nodes[k];
@@ -1920,7 +1940,8 @@ static int ggml_cuda_try_fuse_glu_mmid(ggml_backend_cuda_context * ctx, ggml_cgr
     }
     ggml_tensor * mm = cgraph->nodes[i + 1];
     const ggml_tensor * g = glu->src[0], * u = glu->src[1];
-    if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[1] != glu || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || mm->src[1]->ne[2] <= 32 ||
+    if (mm->op != GGML_OP_MUL_MAT_ID || ggml_get_src_scale(mm, 0) || mm->src[1] != glu ||
+            !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || mm->src[1]->ne[2] <= 32 ||
             !ggml_node_has_n_uses(cgraph, i, 1) || (glu->flags & GGML_TENSOR_FLAG_OUTPUT) ||
             g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || !ggml_are_same_shape(g, glu) || !ggml_are_same_shape(u, glu) ||
             g->nb[1] != u->nb[1] || g->nb[2] != u->nb[2] || g->nb[0] != sizeof(float) || u->nb[0] != sizeof(float) ||
@@ -2139,7 +2160,8 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
-    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
+    if (ggml_get_src_scale(mm1, 0) || ggml_get_src_scale(mm2, 0) ||
+        mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
         ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
         return 0;
     }
@@ -2204,7 +2226,8 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     const ggml_tensor * wg   = nd[8]->src[0];
     ggml_tensor *       dst  = nd[11];
 
-    if (nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
+    if (ggml_get_src_scale(down, 0) || ggml_get_src_scale(nd[4], 0) || ggml_get_src_scale(nd[8], 0) ||
+        nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
         ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] ||
         nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur || nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] ||
         nd[8]->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH || nd[9]->src[0] != nd[8] ||
@@ -2631,10 +2654,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return 2;
         }
     }
-    if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
-        return n;
-    }
-
     // the fused norm kernels launch ne[2] x ne[3] blocks too; past the grid limit the plain ops run chunked
     {
         const ggml_tensor * n0 = cgraph->nodes[i];
@@ -2642,6 +2661,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              n0->op == GGML_OP_ADD) && ggml_cuda_norm_too_wide(n0)) {
             return 0;
         }
+    }
+
+    if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     // consecutive same-shape copies between the same two tensors (delta-net conv-state snapshots)
@@ -3260,7 +3283,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int j2 = next(i), jg = j2 < 0 ? -1 : next(j2);
         if (jg > 0) {
             ggml_tensor * mm2 = cgraph->nodes[j2], * glu = cgraph->nodes[jg];
-            if (mm2->op == GGML_OP_MUL_MAT && glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+            if (mm2->op == GGML_OP_MUL_MAT && !ggml_get_src_scale(mm2, 0) &&
+                    glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
                     ggml_get_op_params_i32(glu, 1) == 0 && glu->src[1] != nullptr &&
                     ((glu->src[0] == node && glu->src[1] == mm2) || (glu->src[0] == mm2 && glu->src[1] == node)) &&
                     mm2->src[1] == node->src[1] && ggml_are_same_shape(node, mm2) &&
@@ -3339,7 +3363,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_tensor * add = cgraph->nodes[ja], * sp = cgraph->nodes[jsp], * mul = cgraph->nodes[jm];
             ggml_tensor * mmb = cgraph->nodes[jb], * sg = cgraph->nodes[js];
             if (add->op == GGML_OP_ADD && sp->op == GGML_OP_UNARY && ggml_get_unary_op(sp) == GGML_UNARY_OP_SOFTPLUS &&
-                    mul->op == GGML_OP_MUL && mmb->op == GGML_OP_MUL_MAT && sg->op == GGML_OP_UNARY &&
+                    mul->op == GGML_OP_MUL && mmb->op == GGML_OP_MUL_MAT && !ggml_get_src_scale(mmb, 0) && sg->op == GGML_OP_UNARY &&
                     ggml_get_unary_op(sg) == GGML_UNARY_OP_SIGMOID && sp->src[0] == add &&
                     (mul->src[0] == sp || mul->src[1] == sp) && same_mem(sg->src[0], mmb) &&
                     (same_mem(add->src[0], node) || same_mem(add->src[1], node))) {
@@ -3537,6 +3561,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, hp, node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {

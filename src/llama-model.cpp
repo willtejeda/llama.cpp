@@ -568,6 +568,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return ret;
         };
 
+        // a Gemma 4 assistant (MTP) model shares the KV cache of the last target layer with own KV of each SWA type,
+        //     but it cannot see the target's layer layout when its weights are split,
+        //     so count the layers with own KV from the end for the target: the shared layers then always get rotation 0
+        auto get_il_eff_kv = [&](const size_t il){
+            if (ud->model->arch != LLM_ARCH_GEMMA4) {
+                return get_il_eff(il);
+            }
+            size_t ret = 0;
+            const bool il_is_swa = hparams.is_swa(il);
+            for (size_t il_next = il + 1; il_next < hparams.n_layer(); il_next++) {
+                ret += hparams.has_kv(il_next) && hparams.is_swa(il_next) == il_is_swa;
+            }
+            return ret;
+        };
+
         uint32_t il;
         std::string prefix;
         size_t rotation;
@@ -577,14 +592,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             prefix = tensor_name.substr(0, length_prefix + 1);
             il = std::stoull(tensor_name.substr(4, length_prefix));
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
-            // attention heads must be on the same device as the KV of the source layer
-            rotation = get_il_eff(is_attn ? hparams.kv_source(il) : il) % ud->n_devices;
+            if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
+                rotation = 0;
+            } else {
+                // attention heads must be on the same device as the KV of the source layer
+                rotation = (is_attn ? get_il_eff_kv(hparams.kv_source(il)) : get_il_eff(il)) % ud->n_devices;
+            }
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff(il) % ud->n_devices;
+            rotation = get_il_eff_kv(il) % ud->n_devices;
         } else {
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
@@ -1510,6 +1530,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2213,8 +2234,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
 
@@ -2226,7 +2248,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // what the target emits keeps its distribution; only the draft proposals change.
     // Default 81920 rows in q4_0: ~112 MiB per GPU of 2 (OPTLOG 226). 0 turns it off.
     static const int64_t draft_vocab = [] { const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB"); return e ? (int64_t) atoll(e) : (int64_t) 81920; }();
-    if (draft_vocab > 0 && output && hparams.n_layer_nextn > 0 && output->buffer && output->ne[1] > draft_vocab &&
+    // An exported D2T head has its own row mapping, and the prefix copy has no companion scales.
+    if (draft_vocab > 0 && !d2t && output && hparams.n_layer_nextn > 0 && output->buffer && output->ne[1] > draft_vocab &&
+            !w_scales.get(output) && !w_scales.get_input(output) &&
             (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
              // Flash-Next's MTP file (its own output head, 248320 rows in q8_0)
              (arch == LLM_ARCH_QWEN4EXP && (int64_t) layers.size() > (int64_t) hparams.n_layer() &&
@@ -2294,6 +2318,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    if (output_draft) {
+        // The reduced head copies rows from output without changing their input basis.
+        const auto it = hdmd.rot.find(output);
+        if (it != hdmd.rot.end()) {
+            hdmd.rot.emplace(output_draft, it->second);
+        }
+    }
+
+    if (arch == LLM_ARCH_QWEN4EXP && d2t) {
+        // Scatter the split draft logits on the host, since ggml_set_rows cannot scatter split vocab rows.
+        if (d2t->type != GGML_TYPE_I32) {
+            throw std::runtime_error("QWEN4EXP MTP: d2t must contain int32 token ids");
+        }
+        mtp_d2t.resize(d2t->ne[0]);
+        ggml_backend_tensor_get(d2t, mtp_d2t.data(), 0, ggml_nbytes(d2t));
+        const int64_t n_vocab = vocab.n_tokens();
+        if (std::any_of(mtp_d2t.begin(), mtp_d2t.end(), [n_vocab](llama_token id) { return id < 0 || id >= n_vocab; })) {
+            throw std::runtime_error("QWEN4EXP MTP: d2t contains an out-of-range token id");
+        }
+    }
 
     return true;
 }
@@ -2736,8 +2780,24 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {

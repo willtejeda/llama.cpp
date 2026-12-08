@@ -645,8 +645,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
     if (cc == GGML_CUDA_CC_VEGA20) {
         switch (type) { // tuned on MI50 (gfx906)
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+                return ne11 <= 4;
+            case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
-                return ne11 <= 7;
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 5;
             case GGML_TYPE_NVFP4:
                 return ne11 <= 6;
             default:
@@ -981,7 +989,7 @@ static __global__ void mul_mat_vec_q(
     // grid, so letting a block cover more rows divides that traffic -- and doing it this way keeps
     // the per-thread accumulator count, and so the register pressure, unchanged. It also removes
     // the cross-warp reduction at the end.
-    constexpr bool split_rows = ncols_dst > 1 && !has_fusion && rows_per_cuda_block % nwarps == 0;
+    constexpr bool split_rows = (ncols_dst > 1 || table_id == MMVQ_PARAMETERS_ORIN) && !has_fusion && rows_per_cuda_block % nwarps == 0;
     constexpr int  rows_per_warp = split_rows ? rows_per_cuda_block/nwarps : rows_per_cuda_block;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
@@ -1008,13 +1016,22 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
-    // MoE host-computed misses (LLAMA_MOE_LRU_HOST): slot -1, the host merge writes that entry's output; nothing to read here
-    if (!shared_expert && ncols_dst == 1 && ids && ids[channel_dst] < 0) {
-        return;
-    }
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    if (ncols_dst == 1 && ids) {
+        const int32_t id = shared_expert ? 0 : ids[channel_dst];
+        if (id < 0) {
+            // A host-computed miss is also -1. The later host merge writes its result on device 0 only.
+            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
+                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+            }
+            return;
+        }
+        channel_x = id;
+        channel_y = fastmodulo(channel_dst, nchannels_y);
+    } else {
+        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+        channel_y = channel_dst;
+    }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -1148,7 +1165,10 @@ static __global__ void mul_mat_vec_q(
     constexpr bool stage_y       = stage_y_warp || stage_y_block;
     constexpr int  y_slots       = stage_y_block ? ncols_dst : nwarps;
 #else
-    constexpr bool stage_y = false;
+    constexpr bool stage_y_warp  = false;
+    constexpr bool stage_y_block = false;
+    constexpr bool stage_y       = false;
+    constexpr int  y_slots       = 1;
 #endif
     constexpr int y_stage_u4     = stage_y ? (y_stage_bytes + 15 + 15)/16 : 1;
     constexpr int y_stage_rounds = (y_stage_u4 + nwarps*warp_size - 1) / (nwarps*warp_size);
@@ -1615,10 +1635,15 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    if (!shared_expert && ids[channel_dst + token_idx * ids_stride] < 0) {
-        return;   // MoE host-computed miss (slot -1), see above
+    const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    if (id < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
     }
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    const uint32_t channel_x = id;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -2208,7 +2233,11 @@ static __global__ void __launch_bounds__(MOE_SK_WARPS*32, 4) k_moe_iq4nl_smallk(
     const int c = blockIdx.y, t = blockIdx.z;
     const int32_t e = ids[t*ids_stride + c];
     if (e < 0) {
-        return;   // host-computed miss (slot -1)
+        const int row = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row < nrows) {
+            dst[t*stride_col_dst + c*stride_channel_dst + row] = 0.0f;
+        }
+        return;
     }
     extern __shared__ uint32_t moe_sk_smem[];
     const int wwords = (int) (32*nb01/4);                     // one warp's 32 rows
@@ -2291,7 +2320,11 @@ static __global__ void __launch_bounds__(128, 4) k_q8_0_smallk(
     const int c = blockIdx.y, t = blockIdx.z;
     const int32_t e = ids ? ids[t*ids_stride + c] : 0;
     if (e < 0) {
-        return;   // host-computed miss (slot -1)
+        const int row = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row < nrows) {
+            dst[t*stride_col_dst + c*stride_channel_dst + row] = 0.0f;
+        }
+        return;
     }
     extern __shared__ uint32_t q8_sk_smem[];
     const int wwords = (int) (32*nb01/4);                     // one warp's 32 rows
@@ -2816,7 +2849,7 @@ bool ggml_cuda_q8_smallk_scale_silu(ggml_backend_cuda_context & ctx, const ggml_
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * x    = sc->src[0];
     const int dev = ggml_cuda_get_device();
-    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != silu || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+    if (mm->op != GGML_OP_MUL_MAT || ggml_get_src_scale(mm, 0) || mm->src[1] != silu || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
             src0->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(silu) || !ggml_is_contiguous(mm) ||
             silu->ne[1] != 1 || silu->ne[2] != 1 || silu->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 ||

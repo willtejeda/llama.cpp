@@ -37,6 +37,7 @@
 #include "fattn-fold-sass.h"
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 // A compact causal mask (I32 [nt], ggml_flash_attn_ext) keeps the first L_t keys of query t, with
@@ -56,16 +57,24 @@ struct fattn_gemm_mask_view {
     int64_t      s;      // row stride in halfs (may be negative)
 };
 
+static int64_t fattn_gemm_mask_scratch(const ggml_tensor * mask, int64_t nt, int64_t nkv) {
+    return !mask ? nkv : mask->type == GGML_TYPE_I32 ? nkv + nt - 1 : 0;
+}
+
 static fattn_gemm_mask_view fattn_gemm_mask_get(const ggml_tensor * mask, const int64_t nt, const int64_t nkv,
-        ggml_cuda_pool_alloc<half> & stair, cudaStream_t stream) {
+        half * stair, cudaStream_t stream) {
+    if (!mask) {
+        // A shared zero row also covers ragged tiles in the embedded fold kernels.
+        CUDA_CHECK(cudaMemsetAsync(stair, 0, nkv*sizeof(half), stream));
+        return { stair, 0 };
+    }
     if (mask->type != GGML_TYPE_I32) {
         return { (const half *) mask->data, (int64_t) (mask->nb[1]/sizeof(half)) };
     }
     const int64_t n = nkv + nt - 1;
-    stair.alloc(n);
-    fattn_gemm_mask_stair<<<(n + 255)/256, 256, 0, stream>>>((const int32_t *) mask->data, stair.get(), n, nt);
+    fattn_gemm_mask_stair<<<(n + 255)/256, 256, 0, stream>>>((const int32_t *) mask->data, stair, n, nt);
     CUDA_CHECK(cudaGetLastError());
-    return { stair.get() + (nt - 1), -1 };
+    return { stair + (nt - 1), -1 };
 }
 
 
@@ -1471,7 +1480,7 @@ struct fa_sparsity_acc {
     }
 };
 
-static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static bool ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using namespace fa_fold;
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -1497,35 +1506,100 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
     // compact causal mask (OPTLOG 248) gave that back: GPU0 min free at 262k, vision, -ub 2048: 656 MiB
     static const int chunk_env  = ggml_cuda_fa_fold_env("GGML_CUDA_FA_FOLD_CHUNK", 2048);
     static const int nsplit_env = ggml_cuda_fa_fold_env("GGML_CUDA_FA_FOLD_SPLIT", 2);
-    const int64_t nsplit = std::max(1, std::min(8, nsplit_env));
-    const int64_t Lsp = ((nkv + nsplit - 1)/nsplit + TK - 1)/TK*TK;   // keys per split
-    const int64_t C = std::max<int64_t>(TK, (std::min<int64_t>(std::min(chunk_env, MAXTILE*TK), Lsp) + TK - 1)/TK*TK);
-    const int64_t nz = nhkv*nsplit;   // virtual heads
+    static const int scratch_mb = ggml_cuda_fa_fold_env("GGML_CUDA_FA_FOLD_SCRATCH_MB", 1408);
+    static const bool sparsity = ggml_cuda_fa_fold_env("GGML_CUDA_FA_SPARSITY", 0) != 0;
+    // The oracle needs a second QK pass over all keys before it can decide which keys to keep.
+    static const float oracle_delta = [] { const char * e = getenv("GGML_CUDA_FA_ORACLE_DELTA"); return e ? (float) atof(e) : 0.0f; }();
+    const bool oracle = oracle_delta > 0.0f;
+    const float oracle_dlog2 = oracle_delta*1.44269504088896341f;
+    const int64_t mask_count = fattn_gemm_mask_scratch(mask, nt, nkv);
+    const int64_t fixed_bytes = nt*sizeof(float) + mask_count*sizeof(half)
+        + (oracle ? N*nhkv*sizeof(float) + 2*sizeof(unsigned long long) : 0);
+    const int64_t budget = int64_t(scratch_mb)*1024*1024 - fixed_bytes;
+    if (budget <= 0) {
+        return false;
+    }
+
+    int64_t nsplit = std::clamp(nsplit_env, 1, 8);
+    auto split_len = [&](int64_t n) { return ((nkv + n - 1)/n + TK - 1)/TK*TK; };
+    const int64_t max_chunk = std::max<int64_t>(TK, (std::min(chunk_env, MAXTILE*TK) + TK - 1)/TK*TK);
+    int64_t Lsp = split_len(nsplit);
+    int64_t C = std::min(max_chunk, Lsp);
+    const int64_t Npad = (N + BN - 1)/BN*BN;
+    auto head_bytes = [&]() -> int64_t {
+        return sizeof(half)*D*N                     // Q
+             + nsplit*(sizeof(half)*(D*C + C*Npad)   // K and P
+                       + sizeof(half2)*DV*(C/2)     // V
+                       + sizeof(float)*(2*(C/TK)*N + 2*DV*N + 3*N));
+    };
+    // LLM shapes keep their default split and head group. For full DiT attention
+    // the heads alone fill the GPU: prefer one split, then group heads, then shrink C.
+    int64_t G = nhkv;
+    if (budget/head_bytes() < nhkv || nhkv > 65535/nsplit) {
+        nsplit = 1;
+        Lsp = split_len(nsplit);
+        C = std::min(max_chunk, Lsp);
+        const int64_t min_group = (sparsity || oracle) ? nhkv : 1;
+        while (C > TK && budget/head_bytes() < min_group) {
+            C -= TK;
+        }
+        G = std::min({ nhkv, budget/head_bytes(), int64_t(65535) });
+        if (G < min_group) {
+            return false;
+        }
+    }
 
     ggml_cuda_pool & pool = ctx.pool();
-    ggml_cuda_pool_alloc<half>  Qf16(pool, D*N*nhkv);
-    ggml_cuda_pool_alloc<half>  K16(pool, D*C*nz);
-    ggml_cuda_pool_alloc<half2> Vp(pool, DV*(C/2)*nz);
-    ggml_cuda_pool_alloc<half>  P(pool, C*((N + BN - 1)/BN*BN)*nz);
-    ggml_cuda_pool_alloc<float> mt(pool, (C/TK)*N*nz);
-    ggml_cuda_pool_alloc<float> lt(pool, (C/TK)*N*nz);
-    ggml_cuda_pool_alloc<float> O(pool, DV*N*nz);
-    ggml_cuda_pool_alloc<float> O2(pool, DV*N*nz);
-    ggml_cuda_pool_alloc<float> mA(pool, N*nz);
-    ggml_cuda_pool_alloc<float> mB(pool, N*nz);
-    ggml_cuda_pool_alloc<float> l_state(pool, N*nz);
-    ggml_cuda_pool_alloc<float> mask_first(pool, nt);
+    ggml_cuda_pool_alloc<float> mask_first(pool);
+    ggml_cuda_pool_alloc<half> mask_stair(pool);
+    ggml_cuda_pool_alloc<float> Mq(pool);
+    ggml_cuda_pool_alloc<unsigned long long> ocnt(pool);
+    if (!mask_first.try_alloc(nt) || (mask_count && !mask_stair.try_alloc(mask_count)) ||
+            (oracle && (!Mq.try_alloc(N*nhkv) || !ocnt.try_alloc(2)))) {
+        return false;
+    }
+
+    // An allocation can still fail below the cap when other GPU residents leave
+    // less memory. The VMM pool frees the members in reverse allocation order.
+    struct fold_ws {
+        ggml_cuda_pool_alloc<half> Qf16, K16, P;
+        ggml_cuda_pool_alloc<half2> Vp;
+        ggml_cuda_pool_alloc<float> mt, lt, O, O2, mA, mB, l_state;
+        explicit fold_ws(ggml_cuda_pool & p) :
+            Qf16(p), K16(p), P(p), Vp(p), mt(p), lt(p), O(p), O2(p), mA(p), mB(p), l_state(p) {}
+    };
+    std::optional<fold_ws> ws;
+    for (;;) {
+        ws.emplace(pool);
+        auto & [Qf16, K16, P, Vp, mt, lt, O, O2, mA, mB, l_state] = *ws;
+        const int64_t z = G*nsplit;
+        if (Qf16.try_alloc(D*N*G) && K16.try_alloc(D*C*z) && P.try_alloc(C*Npad*z) &&
+                Vp.try_alloc(DV*(C/2)*z) && mt.try_alloc((C/TK)*N*z) && lt.try_alloc((C/TK)*N*z) &&
+                O.try_alloc(DV*N*z) && O2.try_alloc(DV*N*z) && mA.try_alloc(N*z) && mB.try_alloc(N*z) &&
+                l_state.try_alloc(N*z)) {
+            break;
+        }
+        ws.reset();
+        if (G == 1 || sparsity || oracle) {
+            return false;
+        }
+        G = (G + 1)/2;
+    }
+    auto & [Qf16, K16, P, Vp, mt, lt, O, O2, mA, mB, l_state] = *ws;
 
     const int64_t dst_s1 = dst->nb[1]/sizeof(float);
     const int64_t dst_s2 = dst->nb[2]/sizeof(float);
-    ggml_cuda_pool_alloc<half> mask_stair(pool);
-    const fattn_gemm_mask_view mview = fattn_gemm_mask_get(mask, nt, nkv, mask_stair, stream);
+    const fattn_gemm_mask_view mview = fattn_gemm_mask_get(mask, nt, nkv, mask_stair.get(), stream);
     const int64_t s_mask = mview.s;
     // compact mask: every row is a prefix, so fully masked tiles may be skipped (GGML_CUDA_FA_PREFIX_SKIP=0: off)
     static const bool prefix_env = ggml_cuda_fa_fold_env("GGML_CUDA_FA_PREFIX_SKIP", 1) != 0;
-    const bool prefix = prefix_env && mask->type == GGML_TYPE_I32;
+    const bool prefix = prefix_env && mask && mask->type == GGML_TYPE_I32;
 
-    fattn_gemm_mask_first_nz<256><<<nt, 256, 0, stream>>>(mview.data, mask_first.ptr, s_mask, (int) nkv);
+    if (mask) {
+        fattn_gemm_mask_first_nz<256><<<nt, 256, 0, stream>>>(mview.data, mask_first.ptr, s_mask, (int) nkv);
+    } else {
+        fattn_gemm_fill<<<(nt + 255)/256, 256, 0, stream>>>(mask_first.ptr, (float) nkv, nt);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     // GGML_CUDA_FA_DUMP=dir (diagnostic): for calls with >= GGML_CUDA_FA_DUMP_MIN_NKV keys (default
@@ -1583,26 +1657,24 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
         }
     }
 
-    static const bool sparsity = ggml_cuda_fa_fold_env("GGML_CUDA_FA_SPARSITY", 0) != 0;
-    // GGML_CUDA_FA_ORACLE_DELTA=d (natural-log units, diagnostic): drop keys whose logit is more than d
-    // below the query's max over all keys; softmax over the rest. An upper bound on what any fast
-    // key selector can achieve at that sparsity. Costs an extra QK pass.
-    static const float oracle_delta = [] { const char * e = getenv("GGML_CUDA_FA_ORACLE_DELTA"); return e ? (float) atof(e) : 0.0f; }();
-    const bool  oracle = oracle_delta > 0.0f;
-    const float oracle_dlog2 = oracle_delta*1.44269504088896341f;
-    ggml_cuda_pool_alloc<float> Mq(pool, oracle ? N*nhkv : 1);
-    ggml_cuda_pool_alloc<unsigned long long> ocnt(pool, 2);
     fa_sparsity_acc sacc;
     std::vector<float> h_mt, h_lt;
 
-    for (int64_t s = 0; s < ns; ++s) {
+    const int64_t groups = (nhkv + G - 1)/G;
+    for (int64_t i = 0; i < ns*groups; ++i) {
+        const int64_t s = i/groups;
+        const int64_t h0 = (i % groups)*G;
+        const int64_t gh = std::min(G, nhkv - h0);
+        const int64_t nz = gh*nsplit;
+        const char * Kg = (const char *) K->data + s*K->nb[3] + h0*K->nb[2];
+        const char * Vg = (const char *) V->data + s*V->nb[3] + h0*V->nb[2];
         if (sparsity) {
             sacc.init(N, nsplit*(Lsp/TK), nhkv);
         }
-        for (int64_t kvh = 0; kvh < nhkv; ++kvh) {
+        for (int64_t kvh = 0; kvh < gh; ++kvh) {
             fattn_gemm_q_to_f16<<<dim3(nt, gqa, 1), 256, 0, stream>>>(
                 (const char *) Q->data + s*Q->nb[3], Qf16.ptr + kvh*N*D,
-                D, nt, Q->nb[1], Q->nb[2], kvh*gqa, scale*0.25f);
+                D, nt, Q->nb[1], Q->nb[2], (h0 + kvh)*gqa, scale*0.25f);
             CUDA_CHECK(cudaGetLastError());
         }
         float * O_cur = O.ptr;
@@ -1625,7 +1697,7 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
                 const int kpb = 256/nb;
                 const int npairs = ntile*TK/2;
                 fa_fold_dequant_launch(K->type, V->type, dim3((npairs + kpb - 1)/kpb, nz, 1), kpb*nb, stream,
-                    (const char *) K->data + s*K->nb[3], (const char *) V->data + s*V->nb[3],
+                    Kg, Vg,
                     K16.ptr, Vp.ptr, K->nb[1], K->nb[2], V->nb[1], V->nb[2], (int) D, g, (int) C);
                 fa_fold_qk2<<<dim3(ntile, (N + BN - 1)/BN, nz), 256, 0, stream>>>(K16.ptr, Qf16.ptr, mview.data,
                     mask_first.ptr, s_mask, P.ptr, mt.ptr, lt.ptr, (int) D, (int) N, (int) nt, (int) C, g);
@@ -1643,7 +1715,7 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
                 const int kpb = 256/nb;   // key pairs per block
                 const int npairs = ntile*TK/2;
                 fa_fold_dequant_launch(K->type, V->type, dim3((npairs + kpb - 1)/kpb, nz, 1), kpb*nb, stream,
-                    (const char *) K->data + s*K->nb[3], (const char *) V->data + s*V->nb[3],
+                    Kg, Vg,
                     K16.ptr, Vp.ptr, K->nb[1], K->nb[2], V->nb[1], V->nb[2], (int) D, g, (int) C);
                 CUDA_CHECK(cudaGetLastError());
             }
@@ -1708,8 +1780,8 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
             std::swap(m_cur, m_nxt);
         }
 
-        fa_fold_finalize<<<dim3(nt, gqa, nhkv), 256, 0, stream>>>(
-            O_cur, m_cur, l_state.ptr, (float *) dst->data + s*(dst->nb[3]/sizeof(float)),
+        fa_fold_finalize<<<dim3(nt, gqa, gh), 256, 0, stream>>>(
+            O_cur, m_cur, l_state.ptr, (float *) dst->data + s*(dst->nb[3]/sizeof(float)) + h0*gqa*dst_s1,
             (int) DV, (int) nt, (int) N, (int) gqa, (int) nsplit, dst_s1, dst_s2);
         CUDA_CHECK(cudaGetLastError());
         if (sparsity) {
@@ -1723,6 +1795,7 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
                 oracle_delta, (long long) nkv, (long long) nt, h[1] ? (double) h[0]/h[1] : 0.0, h[1]);
         }
     }
+    return true;
 }
 
 bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
@@ -1732,7 +1805,7 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (!mask || sinks) {
+    if (sinks || dst->src[5] || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -1764,7 +1837,7 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
     // nb33*(sequence % ne33) (fattn-tile.cuh:860); this path has no equivalent, so a mask
     // that is not broadcast across heads and sequences would silently be read from
     // sequence 0 for every sequence. Decline those shapes and let the tile kernel take them.
-    if (mask->ne[2] != 1 || mask->ne[3] != 1) {
+    if (mask && (mask->ne[2] != 1 || mask->ne[3] != 1)) {
         return false;
     }
     // F16 needs no conversion at all (cuBLAS takes an arbitrary lda, so we point it straight
@@ -1795,8 +1868,7 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
 }
 
 void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (ggml_cuda_fa_fold_usable(dst)) {
-        ggml_cuda_flash_attn_ext_fold(ctx, dst);
+    if (ggml_cuda_fa_fold_usable(dst) && ggml_cuda_flash_attn_ext_fold(ctx, dst)) {
         return;
     }
 
@@ -1874,16 +1946,20 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t dst_s1 = dst->nb[1]/sizeof(float);
     const int64_t dst_s2 = dst->nb[2]/sizeof(float);
     ggml_cuda_pool_alloc<half> mask_stair(pool);
-    const fattn_gemm_mask_view mview = fattn_gemm_mask_get(mask, nt, nkv, mask_stair, stream);
+    const int64_t mask_count = fattn_gemm_mask_scratch(mask, nt, nkv);
+    if (mask_count) {
+        mask_stair.alloc(mask_count);
+    }
+    const fattn_gemm_mask_view mview = fattn_gemm_mask_get(mask, nt, nkv, mask_stair.get(), stream);
     const int64_t s_mask = mview.s;
 
     // Where each mask row stops being zero; the mask is shared by every sequence and head.
-    {
-        dim3 grid(nt, 1, 1);
-        fattn_gemm_mask_first_nz<256><<<grid, 256, 0, stream>>>(
-            mview.data, mask_first.ptr, s_mask, (int) nkv);
-        CUDA_CHECK(cudaGetLastError());
+    if (mask) {
+        fattn_gemm_mask_first_nz<256><<<nt, 256, 0, stream>>>(mview.data, mask_first.ptr, s_mask, (int) nkv);
+    } else {
+        fattn_gemm_fill<<<(nt + 255)/256, 256, 0, stream>>>(mask_first.ptr, (float) nkv, nt);
     }
+    CUDA_CHECK(cudaGetLastError());
 
     for (int64_t s = 0; s < ns; ++s) {
         for (int64_t kvh = 0; kvh < nhkv; ++kvh) {
