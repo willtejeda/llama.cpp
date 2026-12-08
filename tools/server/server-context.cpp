@@ -1575,6 +1575,12 @@ private:
                 const char * e = getenv("LLAMA_SPEC_PAD");
                 return !e || atoi(e) != 0;
             }();
+            // The Pascal verify matvec path only accepts up to eight tokens, including the anchor.
+            const int32_t spec_n_max = common_speculative_n_max(&params_base.speculative);
+            if (spec_pad && spec_n_max > 7) {
+                SRV_INF("fixed-width verify off: drafts of up to %d tokens are wider than the matvec batch\n", spec_n_max);
+                spec_pad = false;
+            }
             params_base.speculative.draft.pad_verify = spec_pad;
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
@@ -4020,7 +4026,7 @@ private:
             if (spec_pad) {
                 const int n_max = common_speculative_n_max(spec.get());
                 const int n_real = (int) draft.size();
-                if (n_real < n_max && n_max <= slot.get_n_draft_max()) {
+                if (n_max <= 7 && n_real < n_max && n_max <= slot.get_n_draft_max()) {
                     draft.resize(n_max, draft.empty() ? slot.sampled : draft.back());
                     slot.spec_n_real = n_real;
                 }
