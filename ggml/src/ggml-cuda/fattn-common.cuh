@@ -468,8 +468,13 @@ template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     static_assert(ne == 2 || ne == 4, "bad ne");
     static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>, "unsupported type");
-    ggml_fp8_e4m3_t tmp[ne];
-    ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, (const ggml_fp8_e4m3_t *) vx + i0);
+    alignas(ne) ggml_fp8_e4m3_t tmp[ne];
+    const auto * src = (const ggml_fp8_e4m3_t *) vx + i0;
+    if ((uintptr_t) src % ne == 0) {
+        ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, src);
+    } else {
+        ggml_cuda_memcpy_1<sizeof(tmp), 1>(tmp, src);
+    }
 
 #pragma unroll
     for (int l = 0; l < ne; ++l) {

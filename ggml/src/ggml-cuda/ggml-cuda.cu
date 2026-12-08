@@ -2872,7 +2872,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F32;
         }
     }
-    if (compute_type == GGML_TYPE_F32 && ggml_cuda_gemm_fold_f32_on() &&
+    // U2 still loads half weights. Native FP32/BF16 weights may exceed the FP16 range.
+    if (compute_type == GGML_TYPE_F32 && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+            ggml_cuda_gemm_fold_f32_on() &&
             ggml_cuda_gemm_fold_try(ctx, src0, src1, dst, /*f32_out=*/true)) {
         return;
     }

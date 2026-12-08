@@ -424,6 +424,41 @@ static __device__ __forceinline__ void fa_fold_row32(const char * __restrict__ r
     }
 }
 
+template <ggml_type KV, typename T>
+static __global__ void fa_gemm_dequant_pitched(const char * src, T * dst, int64_t row_bytes, int64_t blocks, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    float values[QK4_0];
+    fa_fold_row32<KV>(src + i/blocks*row_bytes, i % blocks, values);
+#pragma unroll
+    for (int j = 0; j < QK4_0; ++j) {
+        dst[i*QK4_0 + j] = ggml_cuda_cast<T>(values[j]);
+    }
+}
+
+template <typename T, typename Convert>
+static void fa_gemm_dequant(Convert convert, const ggml_tensor * cache, const char * src, T * dst,
+                            int64_t width, int64_t rows, cudaStream_t stream) {
+    const size_t ts = ggml_type_size(cache->type);
+    if (cache->nb[1] % ts == 0) {
+        convert(src, dst, width, rows, 1, 1, cache->nb[1]/ts, 0, 0, stream);
+        return;
+    }
+    const int64_t blocks = width/QK4_0;
+    const int64_t n = blocks*rows;
+    constexpr int threads = 128;
+    const dim3 grid((n + threads - 1)/threads);
+    if (cache->type == GGML_TYPE_Q4_0) {
+        fa_gemm_dequant_pitched<GGML_TYPE_Q4_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
+    } else {
+        GGML_ASSERT(cache->type == GGML_TYPE_Q8_0);
+        fa_gemm_dequant_pitched<GGML_TYPE_Q8_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Dequantize one chunk of a q4_0 / q8_0 / f16 K and V cache for all KV heads:
 //   K16[h][key][D]              (row per key, D contiguous)
 //   Vp [h][key/2][DV] as half2  (lo lane = even key, hi lane = odd key: the PV A operand)
@@ -1847,15 +1882,13 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
         if (t->type != GGML_TYPE_F16 && ggml_get_to_fp16_nc_cuda(t->type) == nullptr) {
             return false;
         }
-        if (t->nb[1] % sizeof(half) != 0) {
-            return false;
-        }
-        // The strided dequantizers are handed s01 = nb[1]/type_size, i.e. they assume each KV
-        // position is one contiguous run of blocks. Upstream asserts exactly this before the
-        // same call (fattn-common.cuh:1036, GGML_ASSERT(K->nb[0] == ts)); a permuted view
-        // would otherwise be read with the wrong stride and silently produce plausible-looking
-        // attention. Decline instead, so such a tensor falls back to the tile kernel.
-        if (t->nb[0] != ggml_type_size(t->type)) {
+        // Q4_0/Q8_0 rows may have an even byte pitch that isn't a multiple of one quant block.
+        // Other types use the generic converter (or cuBLAS lda), which needs whole elements/blocks.
+        const size_t ts = ggml_type_size(t->type);
+        const bool byte_pitch = t->type == GGML_TYPE_Q4_0 || t->type == GGML_TYPE_Q8_0;
+        const size_t row_align = byte_pitch ? sizeof(half) : ts;
+        if (t->nb[0] != ts || t->nb[1] % row_align != 0 ||
+                (byte_pitch && (t->nb[2] % row_align != 0 || t->nb[3] % row_align != 0))) {
             return false;
         }
     }
@@ -2000,7 +2033,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Kmat = (const half *) Kp;
                     ldK  = K->nb[1]/sizeof(half);
                 } else {
-                    to_fp16_K(Kp, Kf16.ptr, D, nkv_c, 1, 1, K->nb[1]/ggml_type_size(K->type), 0, 0, stream);
+                    fa_gemm_dequant(to_fp16_K, K, Kp, Kf16.ptr, D, nkv_c, stream);
                     Kmat = Kf16.ptr;
                     ldK  = D;
                 }
@@ -2013,7 +2046,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                         ldV    = V->nb[1]/sizeof(float);
                     } else {
                         // exact for q4_0: d*(q-8) needs 15 significant bits, float has 24
-                        to_fp32_V(Vp, Vf32.ptr, DV, nkv_c, 1, 1, V->nb[1]/ggml_type_size(V->type), 0, 0, stream);
+                        fa_gemm_dequant(to_fp32_V, V, Vp, Vf32.ptr, DV, nkv_c, stream);
                         Vmat32 = Vf32.ptr;
                         ldV    = DV;
                     }
@@ -2021,7 +2054,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Vmat = (const half *) Vp;
                     ldV  = V->nb[1]/sizeof(half);
                 } else {
-                    to_fp16_V(Vp, Vf16.ptr, DV, nkv_c, 1, 1, V->nb[1]/ggml_type_size(V->type), 0, 0, stream);
+                    fa_gemm_dequant(to_fp16_V, V, Vp, Vf16.ptr, DV, nkv_c, stream);
                     Vmat = Vf16.ptr;
                     ldV  = DV;
                 }
