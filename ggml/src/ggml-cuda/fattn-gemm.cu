@@ -424,41 +424,6 @@ static __device__ __forceinline__ void fa_fold_row32(const char * __restrict__ r
     }
 }
 
-template <ggml_type KV, typename T>
-static __global__ void fa_gemm_dequant_pitched(const char * src, T * dst, int64_t row_bytes, int64_t blocks, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= n) {
-        return;
-    }
-    float values[QK4_0];
-    fa_fold_row32<KV>(src + i/blocks*row_bytes, i % blocks, values);
-#pragma unroll
-    for (int j = 0; j < QK4_0; ++j) {
-        dst[i*QK4_0 + j] = ggml_cuda_cast<T>(values[j]);
-    }
-}
-
-template <typename T, typename Convert>
-static void fa_gemm_dequant(Convert convert, const ggml_tensor * cache, const char * src, T * dst,
-                            int64_t width, int64_t rows, cudaStream_t stream) {
-    const size_t ts = ggml_type_size(cache->type);
-    if (cache->nb[1] % ts == 0) {
-        convert(src, dst, width, rows, 1, 1, cache->nb[1]/ts, 0, 0, stream);
-        return;
-    }
-    const int64_t blocks = width/QK4_0;
-    const int64_t n = blocks*rows;
-    constexpr int threads = 128;
-    const dim3 grid((n + threads - 1)/threads);
-    if (cache->type == GGML_TYPE_Q4_0) {
-        fa_gemm_dequant_pitched<GGML_TYPE_Q4_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
-    } else {
-        GGML_ASSERT(cache->type == GGML_TYPE_Q8_0);
-        fa_gemm_dequant_pitched<GGML_TYPE_Q8_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 // Dequantize one chunk of a q4_0 / q8_0 / f16 K and V cache for all KV heads:
 //   K16[h][key][D]              (row per key, D contiguous)
 //   Vp [h][key/2][DV] as half2  (lo lane = even key, hi lane = odd key: the PV A operand)
@@ -1354,6 +1319,41 @@ static __global__ void fa_fold_finalize(
 
 } // namespace fa_fold
 
+template <ggml_type KV, typename T>
+static __global__ void fa_gemm_dequant_pitched(const char * src, T * dst, int64_t row_bytes, int64_t blocks, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    float values[QK4_0];
+    fa_fold::fa_fold_row32<KV>(src + i/blocks*row_bytes, i % blocks, values);
+#pragma unroll
+    for (int j = 0; j < QK4_0; ++j) {
+        dst[i*QK4_0 + j] = ggml_cuda_cast<T>(values[j]);
+    }
+}
+
+template <typename T, typename Convert>
+static void fa_gemm_dequant(Convert convert, const ggml_tensor * cache, const char * src, T * dst,
+                            int64_t width, int64_t rows, cudaStream_t stream) {
+    const size_t ts = ggml_type_size(cache->type);
+    if (cache->nb[1] % ts == 0) {
+        convert(src, dst, width, rows, 1, 1, cache->nb[1]/ts, 0, 0, stream);
+        return;
+    }
+    const int64_t blocks = width/QK4_0;
+    const int64_t n = blocks*rows;
+    constexpr int threads = 128;
+    const dim3 grid((n + threads - 1)/threads);
+    if (cache->type == GGML_TYPE_Q4_0) {
+        fa_gemm_dequant_pitched<GGML_TYPE_Q4_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
+    } else {
+        GGML_ASSERT(cache->type == GGML_TYPE_Q8_0);
+        fa_gemm_dequant_pitched<GGML_TYPE_Q8_0><<<grid, threads, 0, stream>>>(src, dst, cache->nb[1], blocks, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static int ggml_cuda_fa_fold_env(const char * name, int def) {
     const char * s = getenv(name);
     return s ? atoi(s) : def;
@@ -2033,7 +2033,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Kmat = (const half *) Kp;
                     ldK  = K->nb[1]/sizeof(half);
                 } else {
-                    fa_fold::fa_gemm_dequant(to_fp16_K, K, Kp, Kf16.ptr, D, nkv_c, stream);
+                    fa_gemm_dequant(to_fp16_K, K, Kp, Kf16.ptr, D, nkv_c, stream);
                     Kmat = Kf16.ptr;
                     ldK  = D;
                 }
@@ -2046,7 +2046,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                         ldV    = V->nb[1]/sizeof(float);
                     } else {
                         // exact for q4_0: d*(q-8) needs 15 significant bits, float has 24
-                        fa_fold::fa_gemm_dequant(to_fp32_V, V, Vp, Vf32.ptr, DV, nkv_c, stream);
+                        fa_gemm_dequant(to_fp32_V, V, Vp, Vf32.ptr, DV, nkv_c, stream);
                         Vmat32 = Vf32.ptr;
                         ldV    = DV;
                     }
@@ -2054,7 +2054,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     Vmat = (const half *) Vp;
                     ldV  = V->nb[1]/sizeof(half);
                 } else {
-                    fa_fold::fa_gemm_dequant(to_fp16_V, V, Vp, Vf16.ptr, DV, nkv_c, stream);
+                    fa_gemm_dequant(to_fp16_V, V, Vp, Vf16.ptr, DV, nkv_c, stream);
                     Vmat = Vf16.ptr;
                     ldV  = DV;
                 }
