@@ -969,7 +969,8 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
-    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
+    internal_async(std::make_unique<ggml_cuda_internal_async>()) {
     mmvq_q8_1_invalidate();
 }
 
@@ -4683,7 +4684,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -4728,6 +4729,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                     continue;
                 }
+
+                ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 {   // debug: GGML_CUDA_SYNC_DEBUG=1 syncs before every node and names the last node that ran before an error
                     static const bool sync_dbg = getenv("GGML_CUDA_SYNC_DEBUG") != nullptr;
@@ -4792,6 +4795,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     cudaEvent_t e1 = prof->ev();
                     CUDA_CHECK(cudaEventRecord(e1, cuda_ctx->stream()));
                     prof->pending.push_back({ggml_cuda_op_prof_key(node, "fused:"), {prof_e0, e1}});
+                }
+
+                // only the first node of a fused group can join
+                for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                    GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
                 }
 
                 if (nodes_to_skip != 0) {
@@ -4883,6 +4891,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     i++;   // ran with this node; the gap makes the next iteration treat it like a fused node
                 }
             }
+            ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
         if (ggml_cuda_op_prof * P = use_cuda_graph ? nullptr : ggml_cuda_op_prof_get(cuda_ctx->device)) {
@@ -5874,9 +5883,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_REPEAT:
             {
-                // the CUDA REPEAT path only implements F32/F16; other types assert at runtime
+                // the CUDA REPEAT path only implements F32/F16/BF16; other types assert at runtime
                 ggml_type src0_type = op->src[0]->type;
-                return src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16;
+                return src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_BF16;
             }
         case GGML_OP_REPEAT_BACK:
                 return op->type == GGML_TYPE_F32 && (op->src[0]->ne[2]*op->src[0]->ne[3]) <= (1 << 15);
@@ -6097,14 +6106,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_PRE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->type == GGML_TYPE_F32;
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
+                op->src[0]->type == op->type && op->src[1]->type == op->type;
         case GGML_OP_HC_MIX:
             return ggml_cuda_hc_mix_supported(op);
         case GGML_OP_DSV4_HC_POST:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
-                op->type == GGML_TYPE_F32;
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
+                op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
+                (op->src[3] == nullptr || op->src[3]->type == op->type);
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

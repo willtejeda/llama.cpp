@@ -10,3 +10,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // hc_post (gated as above, or not) fused with the RMS_NORM + MUL(w) of its output rows; false: not this shape, nothing launched
 bool ggml_cuda_op_dsv4_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate_scale_in,
                                    const ggml_tensor * gate_scale_out, const ggml_tensor * rms, ggml_tensor * mul);
+
+// fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
+void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
+        const ggml_tensor * base, ggml_tensor * dst);
