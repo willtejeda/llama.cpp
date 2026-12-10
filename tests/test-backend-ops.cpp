@@ -11545,6 +11545,45 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// K varies only where Q is zero. An incorrect affine correction biases the softmax toward some rows.
+struct test_flash_attn_ext_q_sum : public test_flash_attn_ext {
+    explicit test_flash_attn_ext_q_sum(ggml_type type_KV)
+        : test_flash_attn_ext(128, 128, 1, {1, 1}, 256, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",q8_1_correction=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_q = strcmp(t->name, "q") == 0;
+            const bool is_k = strcmp(t->name, "k") == 0;
+            const bool is_v = strcmp(t->name, "v") == 0;
+            if (!is_q && !is_k && !is_v) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t nr = ggml_nrows(t);
+            std::vector<float> data(ne0 * nr);
+            for (int64_t r = 0; r < nr; ++r) {
+                for (int64_t i = 0; i < ne0; ++i) {
+                    const int64_t j = i % 32;
+                    constexpr float d = 8.0f / 127.0f;
+                    const float q = j == 0 ? 8.0f : j == 1 ? 0.0f : j == 2 ? -8.0f :
+                        j % 2 == 0 ? (j % 3 + 0.49f) * d : -(j % 3 + 0.51f) * d;
+                    data[r * ne0 + i] = is_q ? q : is_k ? (j == 1 ? -0.75f * (r % 16) : 0.0f) : (r % 16 - 8) / 8.0f;
+                }
+            }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else {
+                std::vector<uint8_t> quantized(ggml_row_size(t->type, ne0) * nr);
+                ggml_quantize_chunk(t->type, data.data(), quantized.data(), 0, nr, ne0, nullptr);
+                ggml_backend_tensor_set(t, quantized.data(), 0, quantized.size());
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -16555,6 +16594,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (ggml_type type_KV : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_q_sum(type_KV));
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
