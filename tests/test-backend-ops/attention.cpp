@@ -1807,6 +1807,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
+    // One or two tokens over a q4_0 or q8_0 cache in the cache layout, for every head size and GQA ratio that can choose the direct tile kernel.
+    for (int64_t hs : {64, 128, 256}) {
+        for (int64_t gqa : {2, 4, 6, 8, 12}) {
+            for (int64_t nb : {1, 2}) {
+                for (ggml_type tkv : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {gqa, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, tkv, tkv, {0, 2, 1, 3}));
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
@@ -2406,6 +2416,17 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // One or two tokens over a q4_0 or q8_0 cache: the vector kernel against the tile kernel that reads the blocks directly.
+    for (int64_t hs : {64, 128, 256}) {
+        for (int64_t gqa : {2, 4, 6, 8, 12}) {
+            for (int64_t nb : {1, 2}) {
+                for (ggml_type tkv : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {gqa, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv, tkv, {0, 2, 1, 3}));
+                }
+            }
+        }
     }
 
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,

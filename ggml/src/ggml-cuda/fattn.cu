@@ -1189,11 +1189,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            // GGML_CUDA_FA_VEC_MAX_Q: largest batch a quantized cache without a direct tile path sends
-            // to vec (two tokens per block). Above it the tile kernel first converts the whole K/V cache
-            // to f16 in pool scratch, which grows with the context.
+            // GGML_CUDA_FA_VEC_MAX_Q: largest batch a quantized cache sends to vec (two tokens per block). Above it the tile
+            // kernel reads q4_0 and q8_0 directly where it can, and first converts the whole cache to f16 where it cannot.
             static const int vec_max_q = [] { const char * e = getenv("GGML_CUDA_FA_VEC_MAX_Q"); return e ? atoi(e) : 2; }();
-            if (Q->ne[1] <= vec_max_q) {
+            // Pascal and older: for one or two tokens that direct tile kernel beats vec, which multiplies in fp32. On a P100 with
+            // q8_0, head size 256 and GQA 4 it writes 6 to 9 % faster with an empty cache and 18 to 25 % faster at 32k tokens.
+            // The tile kernel loads Q in 16-byte steps, so the strides must allow it. GGML_CUDA_FA_TILE_QUANT=0: always vec.
+            static const bool tile_quant = [] { const char * e = getenv("GGML_CUDA_FA_TILE_QUANT"); return !e || atoi(e) != 0; }();
+            const bool tile_direct = tile_quant && Q->ne[1] <= 2 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
+                gqa_opt_applies && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst);
+            if (Q->ne[1] <= vec_max_q && !tile_direct) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
