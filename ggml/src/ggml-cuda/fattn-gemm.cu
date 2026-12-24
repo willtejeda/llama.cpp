@@ -27,7 +27,7 @@
 // cache in f16 -- unlike the tile path, which converts all of K and V on every call and
 // costs 512 MiB per GPU at 262144 context.
 
-#include "common.cuh"
+#include "common-reduce.cuh"
 #include "fattn-common.cuh"   // FATTN_KQ_MAX_OFFSET
 #include "fattn-gemm.cuh"
 #include "convert.cuh"
@@ -38,6 +38,8 @@
 #include <algorithm>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 // A compact causal mask (I32 [nt], ggml_flash_attn_ext) keeps the first L_t keys of query t, with

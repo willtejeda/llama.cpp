@@ -26,6 +26,8 @@
 // to cuBLAS COMPUTE_16F.
 
 #include "gemm-fold.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 #include "mmvq.cuh"
 
 #include <unordered_map>
@@ -822,6 +824,12 @@ static bool gemm_fold_shape_ok(ggml_backend_cuda_context & ctx, const ggml_tenso
         return false;
     }
     return src0->type == GGML_TYPE_F16 || ggml_get_to_fp16_cuda(src0->type) != nullptr;
+}
+
+bool ggml_cuda_gemm_fold_may_write_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                     const ggml_tensor * dst) {
+    return ggml_cuda_gemm_fold_wants_f32(ctx, src0, src1, dst) ||
+        (ggml_cuda_gemm_fold_mode() != 2 && gemm_fold_shape_ok(ctx, src0, src1, dst));
 }
 
 // SwiGLU handoff (see gemm-fold.cuh): the GLU node the graph loop skipped, consumed by the next fold.

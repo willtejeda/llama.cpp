@@ -2,7 +2,7 @@
 // p100-series MoE expert cache (moe-lru), CUDA side: the LRU_DECIDE / LRU_FILL / LRU_ASSEMBLE / LRU_HOST_MERGE ops, copy-engine
 // fills, assembly prefetch and the victim stash. Ported from wispoffates/llama.cpp (p100-series) with the 10-31 decode/prefill
 // work; how it works: p100-docs/MOE.md.
-#include "common.cuh"
+#include "common-context.cuh"
 
 struct lru_fill_desc {
     char * src; char * pool;

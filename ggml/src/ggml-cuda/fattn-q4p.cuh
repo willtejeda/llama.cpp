@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "fattn-common.cuh"
 #include "active-tokens.cuh"
 
@@ -1203,7 +1204,11 @@ static __global__ void flash_attn_ext_q4p(
 
 // Whether flash_attn_ext_q4p handles this op. Kept in one place because the alloc-size path must
 // agree with the dispatch: it reserves no f16 staging when this kernel runs.
-static bool ggml_cuda_fattn_q4p_supported(const ggml_tensor * dst) {
+static bool ggml_cuda_fattn_q4p_supported(const int cc, const ggml_tensor * dst) {
+#if !defined(FLASH_ATTN_AVAILABLE) || defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cc, dst);
+    return false;
+#else
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_FA_Q4P");
         return !s || atoi(s) != 0;
@@ -1217,8 +1222,7 @@ static bool ggml_cuda_fattn_q4p_supported(const ggml_tensor * dst) {
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (cc >= GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_AMD(cc)) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
         return false;
     }
     // GGML_CUDA_FA_Q4P_Q8K=0: q8_0 K (with q4_0 V) back to the generic kernels
@@ -1244,11 +1248,15 @@ static bool ggml_cuda_fattn_q4p_supported(const ggml_tensor * dst) {
     if (mask && (mask->ne[2] != 1 || mask->ne[1] < Q->ne[1] || mask->ne[0] < K->ne[1])) {
         return false;
     }
-    // 32-bit loads of the qs words need 4-aligned rows
-    if (K->nb[1] % 4 != 0 || V->nb[1] % 4 != 0 || (uintptr_t) K->data % 4 != 0 || (uintptr_t) V->data % 4 != 0) {
-        return false;
+    // Word loads need every row, head and sequence base to be 4-byte aligned.
+    for (const ggml_tensor * t : {K, V}) {
+        const uintptr_t base = t->data ? (uintptr_t) t->data : t->view_offs;
+        if ((base | t->nb[1] | t->nb[2] | t->nb[3]) % 4 != 0) {
+            return false;
+        }
     }
     return true;
+#endif
 }
 
 static bool q4p_old() {

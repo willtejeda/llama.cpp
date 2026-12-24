@@ -9,6 +9,8 @@
 // fp32 in a fixed order (deterministic; the order differs from the unfused graph's).
 
 #include "hc-mix.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 
 static constexpr int HM_HC    = 4;     // streams

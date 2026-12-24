@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Prefill GEMM for Pascal: fp16 HFMA2 products with short fp16 chains folded into fp32 accumulators.
 // Replaces cuBLAS COMPUTE_16F (whole-K fp16 accumulation) for quantized/f16 weights x f32
@@ -15,6 +15,10 @@ bool ggml_cuda_gemm_fold_f32_on();
 // instead (exact, and cheap at that size), not in whole-K fp16.
 bool ggml_cuda_gemm_fold_wants_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    const ggml_tensor * dst);
+
+// The FP16 dispatch can still produce full-width output; do not compress its exchanges.
+bool ggml_cuda_gemm_fold_may_write_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                     const ggml_tensor * dst);
 
 // Matmul pairing: the graph loop calls set_partner(next node) before running a MUL_MAT whose next node
 // is a MUL_MAT on the same src1. If this node takes the fold path and the partner qualifies, both run

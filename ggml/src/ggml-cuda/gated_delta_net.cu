@@ -1,7 +1,11 @@
 #include <unordered_map>
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/convert.cuh"
 #include "ggml-cuda/unary.cuh"
 
 // Columns handled per block. Each block re-reads the whole k and q vector for the token, so with
@@ -73,12 +77,12 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
     return rsqrtf(tmp / 128 + eps);
 }
 
-// fuse_in: q and k come before their l2 norm; prologue: q/k RMS norm and raw gate/beta.
-template <int S_v, bool KDA, bool keep_rs_t, bool fuse_in = false, bool replay = false, bool prologue = false>
+// T is the input type for Q/K/V. The state, gates, beta and replay buffers stay F32.
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool fuse_in = false, bool replay = false, bool prologue = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * P100_GDN_NWARPS, 2)
-gated_delta_net_cuda(const float * q,
-                                     const float * k,
-                                     const float * v,
+gated_delta_net_cuda(const T *     q,
+                                     const T *     k,
+                                     const T *     v,
                                      const float * g,
                                      const float * beta,
                                      const float * curr_state,
@@ -107,12 +111,16 @@ gated_delta_net_cuda(const float * q,
                                      float         l2_scale,
                                      float         l2_bias,
                                      const gdn_replay_args rep) {
-    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
+    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
+    static_assert(!fuse_in || (!KDA && S_v == 128 && std::is_same_v<T, float>), "fused Q/K normalization requires F32 and a scalar gate");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     // each warp owns one column, using warp-level primitives to reduce across rows
     const int      lane     = threadIdx.x;
     const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
+    if (col >= S_v) {
+        return;
+    }
 
     const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
     const uint32_t iq3 = fastdiv(sequence, rq3_magic);
@@ -240,9 +248,9 @@ gated_delta_net_cuda(const float * q,
         // multiplies per token (q/k/v/g/beta, three terms each), and sm_60 has no native 64-bit
         // multiply -- each one expands to an IMAD sequence. That was far more instructions than
         // the 16 FMAs of actual work in the loop body. Pure addressing, so bit-identical.
-        const float * q_t = q    + iq3 * sq3      + iq1   * sq1 + lane;
-        const float * k_t = k    + iq3 * sq3      + iq1   * sq1 + lane;
-        const float * v_t = v    + sequence * sv3 + h_idx * sv1 + col;
+        const T *     q_t = q    + iq3 * sq3      + iq1   * sq1 + lane;
+        const T *     k_t = k    + iq3 * sq3      + iq1   * sq1 + lane;
+        const T *     v_t = v    + sequence * sv3 + h_idx * sv1 + col;
         const float * g_t = g    + sequence * sb3 + h_idx * sb1;
         const float * b_t = beta + sequence * sb3 + h_idx * sb1;
 
@@ -254,8 +262,8 @@ gated_delta_net_cuda(const float * q,
         auto load_token = [&]() {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] = k_t[r * warp_size];
-                q_reg[r] = q_t[r * warp_size];
+                k_reg[r] = ggml_cuda_cast<float>(k_t[r * warp_size]);
+                q_reg[r] = ggml_cuda_cast<float>(q_t[r * warp_size]);
             }
 
             if constexpr (fuse_in) {
@@ -281,7 +289,7 @@ gated_delta_net_cuda(const float * q,
                 g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
             }
             g_val = expf(g_log);
-            v_val    = *v_t;
+            v_val = ggml_cuda_cast<float>(*v_t);
 
             if constexpr (replay) {
                 if (rep.st[0] != nullptr) {
@@ -361,9 +369,9 @@ gated_delta_net_cuda(const float * q,
         }
     } else {
         for (int t = 0; t < n_tokens; t++) {
-            const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
-            const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
-            const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+            const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const T * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
 
             const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
             const float * beta_t = beta + gb_offset;
@@ -377,8 +385,8 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                k_reg[r] = k_t[i];
-                q_reg[r] = q_t[i];
+                k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
+                q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
             }
 
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
@@ -392,7 +400,7 @@ gated_delta_net_cuda(const float * q,
             float kv_col = warp_reduce_sum<warp_size>(kv_shard);
 
             // delta[col] = (v[col] - kv[col]) * beta
-            float delta_col = (v_t[col] - kv_col) * beta_val;
+            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - kv_col) * beta_val;
 
             // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
@@ -435,9 +443,9 @@ struct gdn_fused_in_args {
     float         l2_bias  = 0.0f; // the SCALE's bias (0: checked by the matcher), kept as a value like rms_norm_f32_warp's
 };
 
-template <bool KDA, bool keep_rs_t, bool fuse_in = false, bool replay = false>
+template <typename T, bool KDA, bool keep_rs_t, bool fuse_in = false, bool replay = false>
 static void launch_gated_delta_net(
-        const float * q_d, const float * k_d, const float * v_d,
+        const T *     q_d, const T *     k_d, const T *     v_d,
         const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, float * state_d,
         int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
@@ -449,7 +457,7 @@ static void launch_gated_delta_net(
         const gdn_fused_in_args & fin, const gdn_replay_args & rep, cudaStream_t stream, bool prologue = false) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int num_warps = P100_GDN_NWARPS < S_v ? P100_GDN_NWARPS : (int) S_v;  // col must stay < S_v
+    const int num_warps = P100_GDN_NWARPS < S_v ? P100_GDN_NWARPS : (int) S_v;
     dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
     dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
 
@@ -458,18 +466,18 @@ static void launch_gated_delta_net(
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     if constexpr (fuse_in) {
-        GGML_ASSERT(S_v == 128 && warp_size == 32);
-        ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, true, replay>, launch_params,
+        GGML_ASSERT(!prologue && S_v == 128 && warp_size == 32);
+        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, true, replay>, launch_params,
             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
             n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
             sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
             fin.l2_eps, fin.l2_scale, fin.l2_bias, rep);
         return;
     }
-    if constexpr (!KDA && !keep_rs_t) {
+    if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
         if (prologue) {
-            GGML_ASSERT(!fuse_in && S_v == 128 && warp_size == 32);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, false, replay, true>, launch_params,
+            GGML_ASSERT(S_v == 128 && warp_size == 32);
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, false, replay, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
@@ -480,21 +488,21 @@ static void launch_gated_delta_net(
     GGML_ASSERT(!prologue);
     switch (S_v) {
         case 16:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, false, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, false, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
                 fin.l2_eps, fin.l2_scale, fin.l2_bias, rep);
             break;
         case 32:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, false, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, KDA, keep_rs_t, false, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
                 fin.l2_eps, fin.l2_scale, fin.l2_bias, rep);
             break;
         case 64: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, false, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, KDA, keep_rs_t, false, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
@@ -502,7 +510,7 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, false, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, false, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_idx, s_row,
@@ -552,7 +560,8 @@ struct ggml_cuda_gdn_alt_args {
 bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_args & a);
 bool ggml_cuda_gdn_alt_will_run(const ggml_cuda_gdn_alt_args & a);
 
-static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
+template <typename T>
+static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -563,9 +572,9 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     const int64_t S_v = v->ne[0];
     const int64_t H   = v->ne[1];
     return {
-        (const float *) q->data,
-        (const float *) k->data,
-        (const float *) v->data,
+        (const T *) q->data,
+        (const T *) k->data,
+        (const T *) v->data,
         (const float *) g->data,
         (const float *) beta->data,
         (const float *) state->data,
@@ -576,24 +585,25 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         v->ne[2],
         v->ne[3],
         v->ne[3] / q->ne[3],
-        (int64_t) (q->nb[1] / sizeof(float)),
-        (int64_t) (q->nb[2] / sizeof(float)),
-        (int64_t) (q->nb[3] / sizeof(float)),
-        (int64_t) (v->nb[1] / sizeof(float)),
-        (int64_t) (v->nb[2] / sizeof(float)),
-        (int64_t) (v->nb[3] / sizeof(float)),
+        (int64_t) (q->nb[1] / sizeof(T)),
+        (int64_t) (q->nb[2] / sizeof(T)),
+        (int64_t) (q->nb[3] / sizeof(T)),
+        (int64_t) (v->nb[1] / sizeof(T)),
+        (int64_t) (v->nb[2] / sizeof(T)),
+        (int64_t) (v->nb[3] / sizeof(T)),
         (int64_t) (beta->nb[1] / sizeof(float)),
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        // MMA writes only the newest state, not the other rollback slots.
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) == 1 && S_v == 128 && q->ne[0] == 128,
     };
 }
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
     if (ggml_cuda_info().devices[device].warp_size != 32 || v->ne[0] != 128 || v->ne[2] > 32 ||
-            dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 ||
+            dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32 ||
             ggml_knob_i32("GGML_CUDA_GDN_PROLOGUE", 0) == 0) {
         return false;
     }
@@ -601,16 +611,18 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
     }
-    ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+    ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
     args.state_out = cache.data;
     return !ggml_cuda_gdn_mma_supported(device, args);
 }
 
-static void ggml_cuda_op_gated_delta_net_impl(
+template <typename T>
+static void ggml_cuda_op_gated_delta_net_t(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
-        const ggml_cuda_gated_delta_net_prologue * pro = nullptr) {
-    // with fuse_in the kernel takes q and k before their l2 norm (same layout)
+        const ggml_cuda_gated_delta_net_prologue * pro) {
+    // With fuse_in the kernel takes F32 Q/K before their L2 norm (same layout).
     const bool fuse_in = pro == nullptr && cache != nullptr && cache->q != nullptr;
+    GGML_ASSERT((!fuse_in || std::is_same_v<T, float>));
 
     const ggml_tensor * src_q     = fuse_in ? cache->q : dst->src[0];
     const ggml_tensor * src_k     = fuse_in ? cache->k : dst->src[1];
@@ -639,12 +651,22 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const int64_t rq3 = nev3 / neq3;
 
-    // with a prologue the kernel reads what the q, k, g and beta nodes read
-    const float * q_d = pro ? pro->q     : (const float *) src_q->data;
-    const float * k_d = pro ? pro->k     : (const float *) src_k->data;
-    const float * v_d = (const float *) src_v->data;
-    const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
-    const float * b_d = pro ? pro->beta  : (const float *) src_beta->data;
+    const T *     q_d = (const T *) src_q->data;
+    const T *     k_d = (const T *) src_k->data;
+    const T *     v_d = (const T *) src_v->data;
+    const float * g_d = (const float *) src_g->data;
+    const float * b_d = (const float *) src_beta->data;
+    if constexpr (std::is_same_v<T, float>) {
+        // with a prologue the kernel reads what the q, k, g and beta nodes read
+        if (pro) {
+            q_d = pro->q;
+            k_d = pro->k;
+            g_d = pro->alpha;
+            b_d = pro->beta;
+        }
+    } else {
+        GGML_ASSERT(pro == nullptr);
+    }
 
     gdn_fused_in_args fin;
     if (fuse_in) {
@@ -682,13 +704,13 @@ static void ggml_cuda_op_gated_delta_net_impl(
     GGML_ASSERT(ggml_is_contiguous(src_beta));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
-    // strides in floats (beta strides used for both g and beta offset computation)
-    const int64_t sq1 = pro ? pro->sq1 : nbq1 / sizeof(float);
-    const int64_t sq2 = pro ? pro->sq2 : nbq2 / sizeof(float);
-    const int64_t sq3 = pro ? pro->sq3 : nbq3 / sizeof(float);
-    const int64_t sv1 = nbv1 / sizeof(float);
-    const int64_t sv2 = nbv2 / sizeof(float);
-    const int64_t sv3 = nbv3 / sizeof(float);
+    // strides in elements (beta strides used for both g and beta offset computation)
+    const int64_t sq1 = pro ? pro->sq1 : nbq1 / sizeof(T);
+    const int64_t sq2 = pro ? pro->sq2 : nbq2 / sizeof(T);
+    const int64_t sq3 = pro ? pro->sq3 : nbq3 / sizeof(T);
+    const int64_t sv1 = nbv1 / sizeof(T);
+    const int64_t sv2 = nbv2 / sizeof(T);
+    const int64_t sv3 = nbv3 / sizeof(T);
     const int64_t sb1 = pro ? pro->sb1 : nbb1 / sizeof(float);
     const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
     const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
@@ -742,7 +764,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
 #define GDN_LAUNCH_N(KDA, KEEP, FUSE_IN, REPLAY, CURR, IDX, N_TOKENS, REP) \
-    launch_gated_delta_net<KDA, KEEP, FUSE_IN, REPLAY>(q_d, k_d, v_d, g_d, b_d, CURR, dst_d, state_d, \
+    launch_gated_delta_net<T, KDA, KEEP, FUSE_IN, REPLAY>(q_d, k_d, v_d, g_d, b_d, CURR, dst_d, state_d, \
         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, IDX, s_row, fin, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, FUSE_IN, REPLAY) GDN_LAUNCH_N(KDA, KEEP, FUSE_IN, REPLAY, s_d, s_idx, n_tokens, rep)
@@ -753,76 +775,77 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
-        const auto launch = src_pend ? launch_gated_delta_net<false, false, false, true>
-                                     : launch_gated_delta_net<false, false, false, false>;
+        const auto launch = src_pend ? launch_gated_delta_net<T, false, false, false, true>
+                                     : launch_gated_delta_net<T, false, false, false, false>;
         launch(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, n_seqs,
                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride,
                K, s_idx, s_row, fin, rep, stream, /*prologue =*/ true);
         return;
     }
 
-    // upstream's tensor-core chunked kernels (Ampere and later only; never taken on Pascal)
+    // The tensor-core chunked kernels do not handle fused inputs or indirect state.
     if (!fuse_in && s_idx == nullptr) {
+        auto args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
+        args.state_out = state_d;
         if (!src_pend) {
-            ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-            args.state_out = state_d;
             if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
                 return;
             }
         } else if (!rep.keep && rep.st[0] == nullptr) {
-            // the chunked kernels do not replay: replay the pending tokens into the state output, then run the new
-            // tokens from there in place (each thread reads and writes the same state elements)
-            ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
-            args.state     = state_d;
-            args.state_out = state_d;
+            // Replay pending tokens into state_out before launching the chunked kernel in place.
+            args.state = state_d;
             if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
                 gdn_replay_args rep_only = rep;
                 rep_only.keep = true;
                 GDN_LAUNCH_N(false, false, false, true, s_d, s_idx, 0, rep_only);
-                ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+                const bool ran = ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+                GGML_ASSERT(ran);
                 return;
             }
         }
     }
 
-    // p100: the chunked prefill form (gdn-chunked.cu), scalar gate, S_v = 128
-    if (!kda && !fuse_in && S_v == 128) {
-        ggml_cuda_gdn_alt_args a = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-            H, n_tokens, n_seqs, neqk1, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-            scale, state_slot_stride, K, s_idx, s_row };
-        if (!src_pend) {
-            if (ggml_cuda_gdn_alt(ctx, a)) {
+    if constexpr (std::is_same_v<T, float>) {
+        // p100: the chunked prefill form (gdn-chunked.cu), scalar gate, S_v = 128.
+        if (!kda && !fuse_in && S_v == 128) {
+            ggml_cuda_gdn_alt_args a = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                H, n_tokens, n_seqs, neqk1, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                scale, state_slot_stride, K, s_idx, s_row };
+            if (!src_pend) {
+                if (ggml_cuda_gdn_alt(ctx, a)) {
+                    return;
+                }
+            } else if (!rep.keep && rep.st[0] == nullptr && ggml_cuda_gdn_alt_will_run(a)) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                GDN_LAUNCH_N(false, false, false, true, s_d, s_idx, 0, rep_only);
+                a.curr_state = state_d;
+                a.s_idx      = nullptr;
+                a.s_row      = 0;
+                const bool ran = ggml_cuda_gdn_alt(ctx, a);
+                GGML_ASSERT(ran);
                 return;
             }
-        } else if (!rep.keep && rep.st[0] == nullptr && ggml_cuda_gdn_alt_will_run(a)) {
-            // as above: replay into the state output, then the chunked form in place from there (each block reads
-            // its state columns before it writes them)
-            gdn_replay_args rep_only = rep;
-            rep_only.keep = true;
-            GDN_LAUNCH_N(false, false, false, true, s_d, s_idx, 0, rep_only);
-            a.curr_state = state_d;
-            a.s_idx      = nullptr;
-            a.s_row      = 0;
-            const bool ran = ggml_cuda_gdn_alt(ctx, a);
-            GGML_ASSERT(ran);
+        }
+        if (fuse_in) {
+            if (src_pend) {
+                GGML_ASSERT(!keep_rs);
+                GDN_LAUNCH(false, false, true, true);
+            } else if (keep_rs) {
+                GDN_LAUNCH(false, true, true, false);
+            } else {
+                GDN_LAUNCH(false, false, true, false);
+            }
             return;
         }
     }
 
     if (src_pend) {
         GGML_ASSERT(!keep_rs);
-        if (fuse_in) {
-            GDN_LAUNCH(false, false, true, true);
-        } else if (kda) {
+        if (kda) {
             GDN_LAUNCH(true, false, false, true);
         } else {
             GDN_LAUNCH(false, false, false, true);
-        }
-    } else if (fuse_in) {
-        if (keep_rs) {
-            GDN_LAUNCH(false, true, true, false);
-        } else {
-            GDN_LAUNCH(false, false, true, false);
         }
     } else if (kda) {
         if (keep_rs) {
@@ -840,6 +863,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
 #undef GDN_LAUNCH
 #undef GDN_LAUNCH_N
+}
+
+static void ggml_cuda_op_gated_delta_net_impl(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_gated_delta_net_prologue * pro = nullptr) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_op_gated_delta_net_t<float>(ctx, dst, cache, pro);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_cuda_op_gated_delta_net_t<nv_bfloat16>(ctx, dst, cache, pro);
+            break;
+        default:
+            GGML_ABORT("unsupported type %s", ggml_type_name(dst->src[0]->type));
+    }
 }
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

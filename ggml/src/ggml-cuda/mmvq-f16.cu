@@ -3,6 +3,8 @@
 #include "unary.cuh"
 #include "mmvq.cuh"
 
+#include <algorithm>
+#include <type_traits>
 #include <unordered_map>
 
 // q6_K x f32 matvec for 2..16 columns on Pascal, in fp16 with short chains folded into fp32.

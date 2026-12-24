@@ -18,8 +18,10 @@ static __global__ void tile_mm_zero_skipped(const int32_t * __restrict__ ids, fl
     }
 }
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <vector>
 
 // Quantized x f32 GEMM for 9..80 columns on Pascal (sm_60), fused: the weights are read once and decoded tile by tile in shared
 // memory instead of being dequantized to a full fp16 copy for cuBLAS. Types: q6_K, q5_K, q4_K, q8_0, q4_0. Also a grouped MUL_MAT_ID mode for
