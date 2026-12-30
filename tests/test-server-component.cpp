@@ -10,18 +10,25 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -268,6 +275,10 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+#if !defined(_WIN32)
+        const auto perms = fs::status(dir / disk.get_entries().front().name).permissions();
+        t.assert_true("file is owner-only", perms == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
     }
 
     {
@@ -490,6 +501,47 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
     }
 
+#if !defined(_WIN32)
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before leftover files", disk.save(state));
+        const auto path   = dir / disk.get_entries().front().name;
+        const auto target = dir / "target";
+        fs::remove(path);
+        fs::create_symlink(target, path.string() + ".tmp");
+        std::ofstream(path.string() + ".tmp.Ab12yZ") << "partial";
+        t.assert_true("symlink, saved", disk.save(state));
+        t.assert_true("symlink, not followed", !fs::exists(target));
+        t.assert_true("leftover removed", !fs::exists(path.string() + ".tmp.Ab12yZ"));
+        t.assert_true("symlink, new file is owner-only", fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+
+        // a file that cannot be renamed or written is not left behind
+        const auto n_files = [&]() { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); };
+        fs::remove(path);
+        fs::create_directory(path);
+        const auto n_before = n_files();
+        t.assert_true("rename failed, not saved", !disk.save(state));
+        t.assert_equal("rename failed, no temporary file", n_before, n_files());
+
+        // the file size limit makes the write fail like a full disk
+        fs::remove(path);
+        rlimit limit;
+        getrlimit(RLIMIT_FSIZE, &limit);
+        const rlimit limit_small = { 512, limit.rlim_max };
+        const auto   handler     = signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &limit_small);
+        const bool saved_small = disk.save(state);
+        const bool saved_large = disk.save(make_cache_state(n_tok, 1, 100000));
+        setrlimit(RLIMIT_FSIZE, &limit);
+        signal(SIGXFSZ, handler);
+        t.assert_true("write failed, not saved", !saved_small && !saved_large);
+        t.assert_true("write failed, no file", !fs::exists(path));
+        t.assert_equal("write failed, no temporary file", n_before - 1, n_files());
+    }
+#endif
+
     {
         fs::remove_all(dir);
         fs::create_directories(dir);
@@ -705,8 +757,58 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // system prompt [0, 600), last user message [600, 800), generated [800, 1000)
+    server_prompt prompt;
+    prompt.tokens        = make_tokens(1000, 1000, 0);
+    prompt.n_system      = 600;
+    prompt.last_user_pos = 600;
+    prompt.last_user_end = 800;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto is_saved = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 5000);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    t.assert_true("other conversation, same system prompt", is_saved(600, 900));
+    t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
+    t.assert_true("less than half is kept", is_saved(400, 900));
+    t.assert_true("next turn", !is_saved(1000, 1200));
+    t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
+
+    prompt.tokens = make_tokens(660, 660, 0);
+    t.assert_true("too few tokens are lost", !is_saved(600, 900));
+    prompt.tokens = make_tokens(700, 700, 0);
+    t.assert_true("the user message was partly processed", is_saved(600, 900));
+    t.assert_true("the same user message goes on", !is_saved(700, 900));
+
+    prompt.tokens = make_tokens(1000, 1000, 0);
+    prompt.last_user_end = -1;
+    t.assert_true("no message spans", !is_saved(600, 900));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //
@@ -1086,6 +1188,229 @@ static void test_server_queue_deferred_order(testing & t) {
     queue.start_loop();
 
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+}
+
+// metrics tasks posted during yield_to_queue() run on the worker, those posted between two yields wait for a later yield
+// declined (completion) tasks run on the main loop, in order
+static void test_server_queue_yield(testing & t) {
+    server_queue queue;
+
+    std::mutex         mtx;
+    std::vector<int>   handled;            // every task id, in the order the tasks were handled
+    std::vector<int>   declined_order;     // the completion ids, as the main loop handled them
+    std::atomic<bool>  in_yield   { false };
+    std::atomic<int>   n_outside  { 0 };   // tasks the worker handled while no yield was active
+    std::atomic<int>   n_on_worker{ 0 };
+    int                n_metrics  = 0;     // metrics tasks posted so far
+    int                n_late     = 0;     // yields that ended before the worker handled every metrics task posted
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (is_yielding) {
+            if (!in_yield) {
+                n_outside++;
+            }
+            if (task.type != SERVER_TASK_TYPE_METRICS) {
+                return false;
+            }
+            n_on_worker++;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        handled.push_back(task.id);
+        if (task.type == SERVER_TASK_TYPE_COMPLETION) {
+            declined_order.push_back(task.id);
+        }
+        return true;
+    });
+
+    int next_id   = 0;
+    int n_updates = 0;
+    auto post = [&](server_task_type type) {
+        server_task task(type);
+        task.id = next_id++;
+        queue.post(std::move(task));
+    };
+
+    queue.on_update_slots([&]() {
+        // the declined tasks left in the queue make the loop call update_slots() a second time
+        if (n_updates++ > 0) {
+            queue.terminate();
+            return;
+        }
+        for (int r = 0; r < 200; r++) {
+            in_yield = true;
+            queue.yield_to_queue([&]() {
+                if (r % 10 == 9) {
+                    if (r % 20 == 9) {
+                        // a task the worker declines and one it handles
+                        post(SERVER_TASK_TYPE_COMPLETION);
+                        post(SERVER_TASK_TYPE_METRICS);
+                        n_metrics++;
+                    }
+                    // wait for every metrics task posted so far, without a post only the start of the yield wakes the worker
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (n_on_worker != n_metrics && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                        std::this_thread::yield();
+                    }
+                    n_late += n_on_worker != n_metrics;
+                }
+            });
+            in_yield = false;
+            if (r % 10 == 4) {
+                // posted between two yields: a worker still taking tasks would run it now
+                post(SERVER_TASK_TYPE_METRICS);
+                n_metrics++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    queue.start_loop();
+
+    std::vector<int> all(next_id);
+    for (int i = 0; i < next_id; i++) {
+        all[i] = i;
+    }
+    std::vector<int> sorted = handled;
+    std::sort(sorted.begin(), sorted.end());
+    t.assert_equal("no task handled by the worker outside a yield", 0, n_outside.load());
+    t.assert_true("every task handled exactly once", sorted == all);
+    t.assert_equal("the worker handled the metrics tasks", 30, n_on_worker.load());
+    t.assert_equal("the yields that waited for the metrics tasks saw them handled", 0, n_late);
+    t.assert_true("the declined tasks in order", std::is_sorted(declined_order.begin(), declined_order.end()) && declined_order.size() == 10);
+}
+
+// the end of a yield waits for the task the worker is running, the other queued tasks wait for the next yield or the main loop
+// note: task 1 holds the worker for hold_ms, a correct queue fails an attempt only if the main thread stalls that long,
+// so a failed attempt is retried with a longer hold; a queue that runs the whole backlog at the end of a yield fails every attempt
+static void test_server_queue_yield_end(testing & t) {
+    struct result {
+        int n_done_first = -1;
+        int n_done_end   = -1;
+        int n_done       = -1;
+    };
+
+    auto run = [](int hold_ms) {
+        server_queue queue;
+
+        std::atomic<int> n_started { 0 };
+        std::atomic<int> n_done    { 0 };
+
+        queue.on_new_task([&](server_task && task, bool is_yielding) {
+            if (is_yielding) {
+                n_started++;
+                if (task.id == 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+                }
+            }
+            n_done++;
+            return true;
+        });
+
+        auto post_metrics = [&](int id) {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = id;
+            queue.post(std::move(task));
+        };
+        auto wait_until = [](const std::atomic<int> & n, int target) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (n < target && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                std::this_thread::yield();
+            }
+        };
+
+        result res;
+        int n_updates = 0;
+        queue.on_update_slots([&]() {
+            if (n_updates++ > 0) {
+                queue.terminate();
+                return;
+            }
+            // once a yield has waited for a task, the worker sleeps until the next one, so below only post() can wake it
+            queue.yield_to_queue([&]() {
+                post_metrics(0);
+                wait_until(n_done, 1);
+            });
+            res.n_done_first = n_done;
+            queue.yield_to_queue([&]() {
+                for (int id = 1; id < 4; id++) {
+                    post_metrics(id);
+                }
+                wait_until(n_started, 2);
+            });
+            res.n_done_end = n_done;
+            if (res.n_done_end == 4) {
+                queue.terminate(); // no task left for the loop, it would wait for a new one
+            }
+        });
+
+        queue.start_loop();
+        res.n_done = n_done;
+        return res;
+    };
+
+    const std::vector<int> holds_ms = { 100, 500, 1000 };
+    for (const int hold_ms : holds_ms) {
+        const result res = run(hold_ms);
+        t.assert_equal("the worker ran the task posted during the first yield", 1, res.n_done_first);
+        t.assert_equal("every task ran", 4, res.n_done);
+        if (res.n_done_end < 4 || hold_ms == holds_ms.back()) {
+            t.assert_true("the end of the yield waited only for the running task", res.n_done_end >= 2 && res.n_done_end < 4);
+            break;
+        }
+    }
+}
+
+// an exception thrown by a task on the worker is rethrown by yield_to_queue(), and the declined tasks still run in order
+// terminate() inside a yield ends the loop
+static void test_server_queue_yield_exception(testing & t) {
+    server_queue queue;
+
+    std::vector<int> main_order;
+    std::atomic<int> n_thrown { 0 };
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (is_yielding) {
+            if (task.type != SERVER_TASK_TYPE_METRICS) {
+                return false;
+            }
+            n_thrown++;
+            throw std::runtime_error("task failed");
+        }
+        main_order.push_back(task.id);
+        return true;
+    });
+
+    int  n_updates = 0;
+    bool caught    = false;
+    queue.on_update_slots([&]() {
+        if (n_updates++ > 0) {
+            queue.yield_to_queue([&]() {
+                queue.terminate();
+            });
+            return;
+        }
+        try {
+            queue.yield_to_queue([&]() {
+                for (int id = 0; id < 3; id++) {
+                    server_task task(id < 2 ? SERVER_TASK_TYPE_COMPLETION : SERVER_TASK_TYPE_METRICS);
+                    task.id = id;
+                    queue.post(std::move(task));
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                while (n_thrown == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                    std::this_thread::yield();
+                }
+            });
+        } catch (const std::runtime_error &) {
+            caught = true;
+        }
+    });
+
+    queue.start_loop();
+
+    t.assert_true("the worker exception is rethrown by yield_to_queue()", caught);
+    t.assert_true("the declined tasks run in order", main_order == std::vector<int>({ 0, 1 }));
+    t.assert_equal("terminate() inside a yield ends the loop", 2, n_updates);
 }
 
 //
@@ -1903,6 +2228,9 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
+    t.test("server_queue_yield_end",          test_server_queue_yield_end);
+    t.test("server_queue_yield_exception",    test_server_queue_yield_exception);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

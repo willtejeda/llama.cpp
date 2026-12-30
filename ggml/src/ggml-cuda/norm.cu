@@ -1002,19 +1002,6 @@ static void group_norm_f32_cuda(
 
 // Load and store four values at a time without changing the tensor's output dtype.
 template <typename T>
-static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i) {
-    if constexpr (std::is_same_v<T, nv_bfloat16>) {
-        __align__(8) nv_bfloat162 v[2];
-        ggml_cuda_memcpy_1<sizeof(v)>(v, x + 4*i);
-        const float2 lo = ggml_cuda_cast<float2>(v[0]);
-        const float2 hi = ggml_cuda_cast<float2>(v[1]);
-        return make_float4(lo.x, lo.y, hi.x, hi.y);
-    } else {
-        return ((const float4 *) x)[i];
-    }
-}
-
-template <typename T>
 static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, const float4 r) {
     if constexpr (std::is_same_v<T, nv_bfloat16>) {
         const __align__(8) nv_bfloat16 v[4] = {

@@ -55,6 +55,7 @@ struct ggml_cuda_graph {
     // generation of ggml_backend_cuda_context::mmvq_q8_1_ptr this graph was captured against (p100: the q8_1
     // activation cache is a grow-only cudaMalloc whose pointer is baked into captured kernels; see ggml-cuda.cu)
     int mmvq_q8_1_epoch = -1;
+    bool disable_fusion = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
