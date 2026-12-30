@@ -13310,6 +13310,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2048, 64, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1024, 130, 4096, {1, 1}, {1, 1}));
 
+    // Opt-in sm_60 h256 prefill: T=6 fallback, T=7 boundary, partial query/key tiles, and full prompts.
+    for (const auto & shape : {std::array<int, 2>{113, 6}, {113, 7}, {512, 8}, {1024, 75}, {2048, 2048}, {4096, 128}}) {
+        for (std::array<int32_t, 4> permute : {std::array<int32_t, 4>{0, 1, 2, 3}, {0, 2, 1, 3}}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, shape[0], shape[1],
+                true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, permute));
+        }
+    }
+
     // Prefill-shaped correctness at the same operating shape. The sweep above is nb=1, which
     // never reaches the cuBLAS-GEMM attention path: that path fires only at Q->ne[1] >= 128 and
     // K->ne[1] >= 4096, i.e. on essentially every long-context prefill ubatch, and it is ON by

@@ -6,6 +6,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "p60-fa-prefill.cuh"
 #include <vector>
 
 #if !defined(GGML_USE_MUSA)
@@ -890,6 +891,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 static void ggml_cuda_flash_attn_ext_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_p60_fa_prefill(ctx, dst)) {
+        return;
+    }
 
     // cuBLAS-GEMM attention for pre-Volta. On Pascal the tile kernel runs at 18.6%
     // of peak while cuBLAS reaches 13-15 TFLOPS at these same shapes; attention is ~86% of
