@@ -3809,7 +3809,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = build_lora_mm(v_mla, cur);
             cb(cur, "fattn_mla", il);
             cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
-            cur = ggml_cont(ctx0, cur); // Needed because ggml_reshape_2d expects contiguous inputs.
+            // Hy decode only moves a singleton token axis. Its heads are already packed for reshape.
+            if (model.arch != LLM_ARCH_HY_V4_FLASH || !ggml_is_contiguous(cur)) {
+                cur = ggml_cont(ctx0, cur);
+            }
 #endif
         }
 
