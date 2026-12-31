@@ -239,6 +239,48 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Hy4.1 Flash: Q's leading 192 elements are a view of 256, then tokens and heads swap.
+// Unlike the general k_v tests the weight matrix is packed and only the input is strided.
+struct test_mul_mat_mla_q : public test_mul_mat {
+    const bool acc_f32;
+
+    test_mul_mat_mla_q(ggml_type type, int64_t heads, bool acc_f32)
+        : test_mul_mat(type, GGML_TYPE_F32, 512, 1, 192, {heads, 1}, {1, 1}), acc_f32(acc_f32) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",mla_q=1," + VARS_TO_STR1(acc_f32);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, m, bs[0]);
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, type_b, 256, bs[0], n);
+        ggml_tensor * b = ggml_view_3d(ctx, q, k, bs[0], n, q->nb[1], q->nb[2], 0);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, ggml_permute(ctx, b, 0, 2, 1, 3));
+        if (acc_f32) {
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+        }
+        return out;
+    }
+};
+
+static void add_mla_matvec_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (ggml_type type : {GGML_TYPE_BF16, GGML_TYPE_F16}) {
+        for (int64_t heads : {1, 32, 64}) {
+            for (int64_t k : {128, 192, 512}) {
+                const int64_t m = k == 512 ? 256 : 512;
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, 1, k, {heads, 1}, {1, 1}));
+                // Independent pitches: a row gap, extra space between matrices and a nonzero view offset.
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, 1, k, {heads, 1}, {1, 1},
+                        {0, 1, 2, 3}, k + 64, 1, false, m + 1, 16, 4));
+            }
+            test_cases.emplace_back(new test_mul_mat_mla_q(type, heads, false));
+            if (type == GGML_TYPE_F16) {
+                test_cases.emplace_back(new test_mul_mat_mla_q(type, heads, true));
+            }
+        }
+    }
+}
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1250,6 +1292,8 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    add_mla_matvec_cases(test_cases);
+
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {
@@ -2604,6 +2648,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    add_mla_matvec_cases(test_cases);
+
     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
     for (int64_t n : {3072, 3072*512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read

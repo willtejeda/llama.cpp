@@ -477,17 +477,18 @@ static __global__ void mul_mat_vec_f(
 
 #if !defined(GGML_USE_HIP)
 // one warp per row at niter == 1; lane 0 replays mul_mat_vec_f's cross-warp reduction, so results are bitwise equal
-template <int nw>
-static __global__ void mul_mat_vec_f_bf16_warp_rows(
-        const nv_bfloat16 * x_ptr, const float * y_ptr, const float * x_bias, float * dst_ptr,
-        const int ncols2, const int nrows, const int stride_row) {
+template <int nw, bool half_acc, typename T>
+static __device__ __forceinline__ void mul_mat_vec_f_warp_row(
+        const T * x_ptr, const float * y_ptr, const float * x_bias, float * dst_ptr,
+        const int ncols2, const int nrows, const int64_t stride_row) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(warp_size == 32, "the replayed butterfly assumes 32 lanes");
     static_assert(nw >= 2 && nw <= 8, "the replayed butterfly covers at most 8 warps");
 
-    const nv_bfloat16 * GGML_CUDA_RESTRICT x   = x_ptr;
-    const float       * GGML_CUDA_RESTRICT y   = y_ptr;
-    float             * GGML_CUDA_RESTRICT dst = dst_ptr;
+    using T2 = std::conditional_t<std::is_same_v<T, half>, half2, nv_bfloat162>;
+    const T     * GGML_CUDA_RESTRICT x   = x_ptr;
+    const float * GGML_CUDA_RESTRICT y   = y_ptr;
+    float       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
     const int row  = blockIdx.x*(blockDim.x/warp_size) + threadIdx.x/warp_size;
     const int lane = threadIdx.x % warp_size;
@@ -497,8 +498,8 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
         return;
     }
 
-    const nv_bfloat162 * x2 = (const nv_bfloat162 *) (x + int64_t(row)*stride_row);
-    const float2       * y2 = (const float2 *) y;
+    const T2     * x2 = (const T2 *) (x + int64_t(row)*stride_row);
+    const float2 * y2 = (const float2 *) y;
 
     float sumw[nw];
 #pragma unroll
@@ -506,10 +507,23 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
         float sumf = 0.0f;
         const int col2 = w*warp_size + lane;
         if (col2 < ncols2) {
-            const nv_bfloat162 tmpx = x2[col2];
-            const float2       tmpy = y2[col2];
-            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
-            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+            const T2     tmpx = x2[col2];
+            const float2 tmpy = y2[col2];
+            if constexpr (half_acc) {
+#ifdef FP16_AVAILABLE
+                // Match MMVF's single half2 iteration, including rounding y before the product.
+                half2 sumh2 = make_half2(0.0f, 0.0f);
+                sumh2 += tmpx * make_half2(tmpy.x, tmpy.y);
+                sumf = __low2float(sumh2) + __high2float(sumh2);
+#else
+                NO_DEVICE_CODE;
+#endif
+            } else if constexpr (std::is_same_v<T, half>) {
+                ggml_cuda_mad(sumf, __half22float2(tmpx), tmpy);
+            } else {
+                ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+                ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+            }
         }
         sumw[w] = sumf;
     }
@@ -548,6 +562,24 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
         value += x_bias[row];
     }
     dst[row] = value;
+}
+
+template <int nw>
+static __global__ void mul_mat_vec_f_bf16_warp_rows(
+        const nv_bfloat16 * x, const float * y, const float * x_bias, float * dst,
+        const int ncols2, const int nrows, const int stride_row) {
+    mul_mat_vec_f_warp_row<nw, false>(x, y, x_bias, dst, ncols2, nrows, stride_row);
+}
+
+// One grid for all MLA heads. The query may have a RoPE suffix outside the dot product;
+// neither its pitch nor the matrix pitch can be inferred from the logical shape.
+template <int nw, typename T, typename type_acc>
+static __global__ void mul_mat_vec_f_warp_heads(
+        const T * x, const float * y, float * dst, int nrows,
+        int64_t stride_row, int64_t stride_x, int64_t stride_y, int64_t stride_dst) {
+    const int h = blockIdx.y;
+    mul_mat_vec_f_warp_row<nw, std::is_same_v<type_acc, half>>(
+        x + h*stride_x, y + h*stride_y, nullptr, dst + h*stride_dst, nw*32, nrows, stride_row);
 }
 #endif // !defined(GGML_USE_HIP)
 
@@ -604,6 +636,30 @@ void launch_mul_mat_vec_f_cuda(
 
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> &&
+                  (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, half>)) {
+        // Only the one-iteration Pascal projections. Keep broadcasts, expert IDs, fusions
+        // and single matrices on their existing paths. MMVF already checks pair alignment.
+        if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_PASCAL && !ids &&
+                (nchannels_dst == 32 || nchannels_dst == 64) && nchannels_x == nchannels_dst && nchannels_y == nchannels_dst &&
+                nsamples_dst == 1 && !fusion.x_bias && !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+                ((nrows == 512 && (ncols == 128 || ncols == 192)) || (nrows == 256 && ncols == 512))) {
+            constexpr int rows_per_block = 8;
+            const ggml_cuda_kernel_launch_params params = {
+                dim3(nrows / rows_per_block, nchannels_dst), dim3(rows_per_block*warp_size), 0, stream};
+            const auto launch = [&](auto kernel) {
+                ggml_cuda_kernel_launch(kernel, params, x, y, dst, nrows, stride_row, stride_channel_x, stride_channel_y, stride_channel_dst);
+            };
+            switch (ncols) {
+                case 128: launch(mul_mat_vec_f_warp_heads<2, T, type_acc>); return;
+                case 192: launch(mul_mat_vec_f_warp_heads<3, T, type_acc>); return;
+                case 512: launch(mul_mat_vec_f_warp_heads<8, T, type_acc>); return;
+            }
+        }
+    }
+#endif
 
     int64_t block_size_best = warp_size;
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
