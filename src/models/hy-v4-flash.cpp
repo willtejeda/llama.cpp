@@ -20,7 +20,9 @@ static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
 // q and k get the same reorder, so their dot product does not change
 ggml_tensor * llama_model_hy_v4_flash::rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_rot = x->ne[0];
-    x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
+    // Split the dense pair axis in place. Keep the original head and token pitches
+    // so the transpose gathers the suffix directly, without first packing it.
+    x = ggml_view_4d(ctx, x, 2, n_rot/2, x->ne[1], x->ne[2], 2*x->nb[0], x->nb[1], x->nb[2], 0);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
     return ggml_reshape_3d(ctx, x, n_rot, x->ne[2], x->ne[3]);
 }

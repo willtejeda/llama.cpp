@@ -1186,6 +1186,25 @@ struct test_cont : public test_case {
     }
 };
 
+// Transpose interleaved RoPE pairs straight from the suffix of each Q/K head.
+struct test_cont_mla_rope : public test_case {
+    const int64_t width, heads, tokens;
+
+    test_cont_mla_rope(int64_t width, int64_t heads, int64_t tokens)
+        : width(width), heads(heads), tokens(tokens) {}
+
+    std::string vars() override {
+        return "mla_rope=1," + VARS_TO_STR3(width, heads, tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads, tokens);
+        ggml_tensor * pairs = ggml_view_4d(ctx, x, 2, 32, heads, tokens,
+                2*x->nb[0], x->nb[1], x->nb[2], (width - 64)*x->nb[0]);
+        return ggml_cont(ctx, ggml_permute(ctx, pairs, 1, 0, 2, 3));
+    }
+};
+
 // GGML_OP_ADD
 // GGML_OP_SUB
 // GGML_OP_MUL
@@ -4522,6 +4541,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
                 test_cases.emplace_back(new test_cont(type_dst, ne, false, perm));
             }
         }
+    }
+
+    for (int64_t tokens : {1, 7}) {
+        test_cases.emplace_back(new test_cont_mla_rope(576,  1, tokens));
+        test_cases.emplace_back(new test_cont_mla_rope(256, 32, tokens));
+        test_cases.emplace_back(new test_cont_mla_rope(256, 64, tokens));
+        test_cases.emplace_back(new test_cont_mla_rope(128, 64, tokens));
     }
 
     test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {8192, 515, 1, 1}));
