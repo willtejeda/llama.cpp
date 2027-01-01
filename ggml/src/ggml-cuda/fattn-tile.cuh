@@ -779,7 +779,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     float KQ_max_new[cpw];
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_max_new[jc0] = KQ_max[jc0];
+        // the values of a KQ column are spread across all threads of a warp
+        KQ_max_new[jc0] = fattn_limit_KQ_sum(KQ_max[jc0], warp_size*KQ_sum[jc0]);
     }
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
@@ -907,6 +908,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
+
+#ifdef FAST_FP16_AVAILABLE
+    // Adding single values to VKQ loses the ones that are too small relative to the total sum, so sum up the batch first.
+    __align__(16) half2 VKQ_batch[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+#endif // FAST_FP16_AVAILABLE
+
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         if constexpr (ncols2 == 6 && std::is_same_v<T_V, block_q4_0>) {
@@ -947,7 +954,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+                    VKQ_batch[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
                 }
             }
         }
@@ -985,7 +992,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 
 #ifdef FAST_FP16_AVAILABLE
-    // p100: fold the tile's half2 partial sums into the fp32 running accumulator and reset.
+    // p100: fold the tile's half2 partial sums into the fp32 running accumulator.
     // VKQ otherwise accumulates over the entire KV cache in an 11-bit mantissa, and the
     // error grows as sqrt(context): NMSE against the fp32 CPU reference measured 3.2e-6 at
     // kv=512 and 2.8e-5 at kv=65536. Folding per tile bounds it to nbatch_fa terms while the
@@ -998,10 +1005,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
                 const int i = jc*((DVp/2)/warp_size) + i0/warp_size;
-                VKQ_f[i].x += __low2float (VKQ[i]);
-                VKQ_f[i].y += __high2float(VKQ[i]);
-                VKQ[i] = make_half2(0.0f, 0.0f);
+                VKQ_f[i].x += __low2float (VKQ_batch[i]);
+                VKQ_f[i].y += __high2float(VKQ_batch[i]);
             }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
+            VKQ[i] += VKQ_batch[i];
         }
     }
 #endif // FAST_FP16_AVAILABLE
