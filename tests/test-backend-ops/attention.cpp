@@ -662,6 +662,41 @@ struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
     }
 };
 
+// p100k: compact causal mask (llama_kv_cache::kq_mask_prefix): I32 [nb], the number of leading keys each query keeps
+struct test_flash_attn_ext_mask_compact : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",mask_compact";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ref = test_flash_attn_ext::build_graph(ctx);
+        ggml_set_name(ref, "ref");
+
+        ggml_tensor * m = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb);
+        ggml_set_name(m, "keep");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, ref->src[0], ref->src[1], ref->src[2], m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
+        ggml_prec_set_acc(out, prec);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        // a batch at the end of the used cells, the rest of the cells is empty
+        ggml_tensor * m = ggml_get_tensor(ctx, "keep");
+        std::vector<int32_t> keep(nb);
+        for (int64_t i = 0; i < nb; ++i) {
+            keep[i] = std::max<int64_t>(1, kv - kv/8 - nb + 1 + i);
+        }
+        ggml_backend_tensor_set(m, keep.data(), 0, keep.size()*sizeof(int32_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -2196,6 +2231,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 512, true, false, 0, 0,
                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
+    // p100k: compact causal mask
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t hs : {64, 128}) {
+            for (int64_t nb : {32, 75, 512}) {
+                for (int64_t kv : {256, 1024, 4096}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_mask_compact(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type));
+                }
+            }
+        }
     }
 
     // one mask shared by every Q sequence
